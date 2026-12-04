@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>鼻歌スケッチ</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #121218; color: #e8e8ee; font: 14px/1.4 -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+  body { display: flex; flex-direction: column; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 12px; background: #1b1b24; border-bottom: 1px solid #2a2a36; }
+  .bar.sub { background: #17171f; }
+  .group { display: flex; align-items: center; gap: 6px; }
+  .sepv { width: 1px; height: 22px; background: #33333f; }
+  button, select, input[type=number], input[type=text] {
+    font: inherit; color: inherit; background: #2a2a38; border: 1px solid #3a3a4a; border-radius: 6px; padding: 5px 10px;
+  }
+  button { cursor: pointer; white-space: nowrap; }
+  button:hover { background: #343446; }
+  button:disabled { opacity: .4; cursor: default; }
+  input[type=number] { width: 64px; }
+  #title { width: 180px; font-weight: 600; }
+  #rec { background: #5a1f28; border-color: #8a2f3c; font-weight: 600; }
+  #rec.on { background: #e0414f; color: #fff; animation: blink 1s infinite; }
+  @keyframes blink { 50% { opacity: .7; } }
+  #play { background: #1f4a33; border-color: #2f7a52; font-weight: 600; min-width: 84px; }
+  #play.on { background: #2f7a52; }
+  label { display: flex; align-items: center; gap: 4px; white-space: nowrap; color: #b8b8c8; }
+  details { position: relative; }
+  summary { cursor: pointer; list-style: none; padding: 5px 10px; border: 1px solid #3a3a4a; border-radius: 6px; background: #2a2a38; }
+  summary::-webkit-details-marker { display: none; }
+  .panel { position: absolute; z-index: 20; top: 36px; right: 0; width: 300px; padding: 12px; background: #20202b; border: 1px solid #3a3a4a; border-radius: 8px; display: grid; grid-template-columns: auto 1fr; gap: 8px 10px; align-items: center; box-shadow: 0 8px 24px rgba(0,0,0,.5); }
+  .panel label { justify-content: flex-end; }
+  .panel .full { grid-column: 1 / -1; }
+  #rollwrap { flex: 1; position: relative; min-height: 0; }
+  #roll { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+  #status { padding: 6px 12px; background: #1b1b24; border-top: 1px solid #2a2a36; color: #a8a8bc; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  #msg { color: #ffd166; }
+  .hint { color: #77778a; }
+  #chordMenu { position: absolute; z-index: 30; display: none; padding: 8px; background: #20202b; border: 1px solid #3a3a4a; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.5); width: 230px; }
+  #chordMenu .opts { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+  #chordMenu button { padding: 3px 8px; }
+  #chordMenu input { width: 100%; }
+  #toast { position: fixed; left: 50%; bottom: 48px; transform: translateX(-50%); background: #ffd166; color: #111; padding: 8px 16px; border-radius: 8px; opacity: 0; transition: opacity .25s; pointer-events: none; z-index: 50; }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <input id="title" type="text" placeholder="タイトル">
+  <div class="sepv"></div>
+  <div class="group">
+    <button id="rec" title="R">● 録音</button>
+    <label title="1小節のカウントのあとにクリックが鳴ります。ヘッドホン推奨"><input id="metro" type="checkbox" checked>メトロノーム</label>
+    <button id="fileBtn" title="スマホのボイスメモなどを読み込む">音声ファイル…</button>
+    <input id="file" type="file" accept="audio/*,video/*" hidden>
+  </div>
+  <div class="sepv"></div>
+  <div class="group">
+    <button id="play" title="Space">▶ 再生</button>
+    <label><input id="loop" type="checkbox" checked>ループ</label>
+    <label title="録音した鼻歌も一緒に鳴らす"><input id="overlay" type="checkbox">鼻歌も鳴らす</label>
+  </div>
+  <div class="sepv"></div>
+  <div class="group">
+    <label>BPM <input id="bpm" type="number" min="40" max="240"></label>
+    <label>キー <select id="key"></select></label>
+    <label>小節 <input id="bars" type="number" min="1" max="64"></label>
+  </div>
+</div>
+<div class="bar sub">
+  <div class="group">
+    <label>メロディ <select id="lead">
+      <option value="piano">ピアノ</option><option value="synth">シンセ</option><option value="strings">ストリングス</option><option value="flute">フルート</option>
+    </select></label>
+    <label>コード <select id="chordStyle">
+      <option value="block">刻み</option><option value="arp">アルペジオ</option><option value="pad">白玉（パッド）</option><option value="off">なし</option>
+    </select></label>
+    <label>ベース <select id="bass">
+      <option value="root">4分</option><option value="8th">8分</option><option value="off">なし</option>
+    </select></label>
+    <label>ドラム <select id="drums">
+      <option value="8beat">8ビート</option><option value="four">4つ打ち</option><option value="slow">ゆったり</option><option value="off">なし</option>
+    </select></label>
+  </div>
+  <div class="sepv"></div>
+  <div class="group">
+    <button id="tdown" title="半音下げる">♭ 移調</button>
+    <button id="tup" title="半音上げる">♯ 移調</button>
+    <button id="autoChord">コード自動</button>
+    <button id="undo" title="⌘Z">↶</button>
+    <button id="redo" title="⇧⌘Z">↷</button>
+  </div>
+  <details id="settings">
+    <summary>変換設定 ▾</summary>
+    <div class="panel">
+      <label>音の拾い方</label>
+      <select id="sens"><option value="0.12">控えめ（雑音が多いとき）</option><option value="0.06" selected>ふつう</option><option value="0.03">敏感（声が小さいとき）</option></select>
+      <label>短い音を捨てる</label>
+      <select id="minDur"><option value="0.05">50ms 未満</option><option value="0.08" selected>80ms 未満</option><option value="0.13">130ms 未満</option></select>
+      <label>リズムの細かさ</label>
+      <select id="quant"><option value="1">16分</option><option value="2" selected>8分</option><option value="4">4分</option></select>
+      <label>コードの間隔</label>
+      <select id="rate"><option value="1" selected>1小節ごと</option><option value="2">2拍ごと</option></select>
+      <label class="full" style="justify-content:flex-start"><input id="snap" type="checkbox" checked>キーの音階に寄せる（音痴補正）</label>
+      <label class="full" style="justify-content:flex-start"><input id="autoKey" type="checkbox" checked>キーを自動で判定</label>
+      <label class="full" style="justify-content:flex-start"><input id="autoBpm" type="checkbox" checked>BPM を自動で推定（メトロノームなしのとき）</label>
+      <button id="retrans" class="full">この設定で変換し直す</button>
+    </div>
+  </details>
+  <div class="sepv"></div>
+  <div class="group">
+    <button id="share">リンクをコピー</button>
+    <button id="midi">MIDI</button>
+    <button id="wav">WAV</button>
+    <button id="newSong">新規</button>
+  </div>
+</div>
+<div id="rollwrap">
+  <canvas id="roll"></canvas>
+  <div id="chordMenu"><div class="opts"></div><input type="text" placeholder="例: Fmaj7, G/B, Am7 → Enter"></div>
+</div>
+<div id="status">
+  <span id="msg"></span>
+  <span class="hint">クリック：音を置く・ドラッグで長さ ／ 音をドラッグ：移動・右端で長さ ／ 右クリック：消す ／ ↑↓：音程 ／ 上の段：コード変更・再生位置 ／ ⌘+ホイール：ズーム</span>
+</div>
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>
