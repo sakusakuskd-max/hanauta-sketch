@@ -448,7 +448,18 @@ async function importFile(file) {
   const c = ensureAudio();
   msg('読み込み中…');
   try {
-    const buf = await c.decodeAudioData(await file.arrayBuffer());
+    const bytes = await file.arrayBuffer();
+    let buf;
+    try { buf = await c.decodeAudioData(bytes.slice(0)); }
+    catch (err) {
+      // ボイスメモの「ロスレス」(ALAC) は Chrome / Edge / Firefox では読めない
+      const head = new TextDecoder('latin1').decode(new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 1 << 20)));
+      if (head.includes('alac')) {
+        msg('この m4a はロスレス（ALAC）形式なので、このブラウザでは読めません。Safari で開くか、iPhone の 設定 → ボイスメモ → 音質 を「圧縮」にして録り直してください');
+        return;
+      }
+      throw err;
+    }
     const mono = new Float32Array(buf.length);
     for (let ch = 0; ch < buf.numberOfChannels; ch++) {
       const d = buf.getChannelData(ch);
@@ -1110,6 +1121,14 @@ const restart = () => { if (player) { stop(); play(); } };
 
 $('rec').onclick = () => (recState ? stopRec() : startRec());
 $('fileBtn').onclick = () => $('file').click();
+// ファイルをドラッグ＆ドロップでも読み込めるように
+window.addEventListener('dragover', e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); });
+window.addEventListener('drop', e => {
+  const f = e.dataTransfer.files[0];
+  if (!f) return;
+  e.preventDefault();
+  importFile(f);
+});
 $('file').onchange = e => { const f = e.target.files[0]; if (f) importFile(f); e.target.value = ''; };
 $('play').onclick = () => (player ? stop() : play());
 $('title').oninput = e => { song.title = e.target.value; save(); };
