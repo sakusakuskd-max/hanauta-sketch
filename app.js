@@ -1,5 +1,6 @@
 'use strict';
-// 鼻歌スケッチ：鼻歌 → 音程検出(YIN) → 音符化・クオンタイズ → キー判定・コード付け → 伴奏つき再生 / MIDI・WAV・リンク共有
+// 鼻歌スケッチ：鼻歌 → 音程検出(YIN) → 音符化・クオンタイズ → キー判定・コード付け → ジャンル別の伴奏つき再生 / MIDI・WAV・リンク共有
+// トラックごとに鼻歌（口ドラム）を重ね録りできる
 
 // ===== 定数・小物 =====
 const SPB = 16;                         // 1小節 = 16分音符 16個（4/4 のみ）
@@ -17,24 +18,170 @@ const median = a => {
 const noteName = m => NN[pcOf(m)] + (Math.floor(m / 12) - 1);
 const keyName = k => NN[k.tonic] + (k.mode === 'minor' ? 'm' : '');
 const hz = m => 440 * Math.pow(2, (m - 69) / 12);
+function rngOf(seed) {                  // mulberry32
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
+// ===== 楽器 =====
+const INSTS = {
+  piano: { label: 'ピアノ', prog: 0 }, epiano: { label: 'エレピ', prog: 4 }, organ: { label: 'オルガン', prog: 16 },
+  pluck: { label: 'アコギ', prog: 24 }, dist: { label: 'エレキギター', prog: 29 }, synth: { label: 'シンセリード', prog: 81 },
+  square: { label: 'ピコピコ', prog: 80 }, strings: { label: 'ストリングス', prog: 48 }, brass: { label: 'ブラス', prog: 61 },
+  flute: { label: 'フルート', prog: 73 }, bell: { label: '鉄琴', prog: 9 }, koto: { label: '琴', prog: 107 },
+  pad: { label: 'パッド', prog: 89 }, stab: { label: 'シンセ和音', prog: 81 },
+  bass: { label: 'ベース', prog: 33, role: 'bass' }, synthbass: { label: 'シンセベース', prog: 38, role: 'bass' },
+  chipbass: { label: 'ピコピコベース', prog: 38, role: 'bass' },
+  drums: { label: 'ドラム（口で）', prog: null, role: 'drums' },
+};
+const roleOf = inst => (INSTS[inst] && INSTS[inst].role) || 'melody';
+const ROLE_JP = { melody: 'メロディ', bass: 'ベース', drums: 'ドラム' };
+const TRACK_COLORS = ['#5cc8f0', '#f0a35c', '#9be07e', '#e07ec8', '#c8b0ff', '#ffd166', '#7ee0d8', '#ff8a8a'];
+
+// ドラム（GM のノート番号で持つ）
+const DRUM_KIT = { 36: 'kick', 37: 'rim', 38: 'snare', 39: 'clap', 42: 'hat', 45: 'tom', 46: 'ohat', 49: 'crash', 51: 'ride' };
+const DRUM_NOTE = Object.fromEntries(Object.entries(DRUM_KIT).map(([k, v]) => [v, +k]));
+const DRUM_ROWS = Object.keys(DRUM_KIT).map(Number);
+const DRUM_JP = { kick: 'キック', rim: 'リム', snare: 'スネア', clap: 'クラップ', hat: 'ハイハット', tom: 'タム', ohat: 'オープンHH', crash: 'クラッシュ', ride: 'ライド' };
+const snapDrum = m => DRUM_ROWS.reduce((a, b) => (Math.abs(b - m) < Math.abs(a - m) ? b : a));
+
+// ===== 伴奏パターン（1区間 = 16分 16個ぶん。2拍ごとのときは前半だけ使う） =====
+const hits = list => (vo, a, len, add) => { for (const [k, l, v] of list) if (k < len) vo.forEach(p => add(a + k, Math.min(l, len - k), p, v)); };
+const COMP = {
+  block: { label: '4分刻み', f: hits([[0, 3, 1], [4, 3, 0.8], [8, 3, 0.9], [12, 3, 0.8]]) },
+  eighth: { label: '8分刻み', f: hits([0, 2, 4, 6, 8, 10, 12, 14].map(k => [k, 1.6, k % 4 ? 0.7 : 1])) },
+  sync: { label: 'シンコペーション', f: hits([[0, 3, 1], [3, 3, 0.8], [6, 4, 0.85], [10, 2, 0.8], [12, 4, 0.85]]) },
+  offbeat: { label: '裏打ち', f: hits([[2, 1.5, 0.9], [6, 1.5, 0.9], [10, 1.5, 0.9], [14, 1.5, 0.9]]) },
+  strum: {
+    label: 'ストローク', f: (vo, a, len, add) => {
+      for (const [k, l, v, dir] of [[0, 4, 1, 1], [4, 2, 0.7, 1], [6, 2, 0.75, -1], [10, 2, 0.8, -1], [12, 2, 0.7, 1], [14, 2, 0.75, -1]]) {
+        if (k >= len) continue;
+        (dir > 0 ? vo : [...vo].reverse()).forEach((p, i) => add(a + k + i * 0.08, Math.min(l, len - k), p, v * (1 - i * 0.06)));
+      }
+    },
+  },
+  arp: {
+    label: 'アルペジオ', f: (vo, a, len, add) => {
+      const seq = [...vo, vo[0] + 12], order = [0, 1, 2, 3, 2, 1];
+      for (let k = 0; k < len; k += 2) add(a + k, 2, seq[order[(k / 2) % order.length] % seq.length], k % 4 ? 0.8 : 0.95);
+    },
+  },
+  arp16: {
+    label: '速いアルペジオ', f: (vo, a, len, add) => {
+      const up = [...vo, ...vo.map(p => p + 12)], seq = [...up, ...up.slice(1, -1).reverse()];
+      for (let k = 0; k < len; k++) add(a + k, 1, seq[k % seq.length], k % 4 ? 0.7 : 0.9);
+    },
+  },
+  broken: {
+    label: '分散和音', f: (vo, a, len, add, ch) => {
+      const r = 48 + pcOf(ch.root), th = ch.iv[1], fi = ch.iv[2] || 7;
+      const seq = [r - 12, r - 12 + fi, r, r + th, r + fi, r + th, r, r - 12 + fi];
+      for (let k = 0; k < len; k += 2) add(a + k, 2.5, seq[(k / 2) % seq.length], k % 8 ? 0.7 : 0.9);
+    },
+  },
+  charleston: { label: 'ジャズ風', f: hits([[0, 3, 0.9], [6, 3, 0.8], [8, 3, 0.85], [14, 2, 0.75]]) },
+  bossa: { label: 'ボサノバ', f: hits([[0, 2, 0.9], [3, 2, 0.8], [6, 3, 0.85], [10, 2, 0.8], [13, 3, 0.85]]) },
+  bounce: { label: 'ズンチャッ', f: hits([[4, 3, 0.85], [12, 3, 0.85]]) },
+  pad: { label: '白玉（伸ばす）', f: (vo, a, len, add) => vo.forEach(p => add(a, len, p, 0.9)) },
+  off: { label: 'なし', f: () => { } },
+};
+const BASS = {
+  root: { label: '4分', f: (b, ch, nx, len, add) => { for (let k = 0; k < len; k += 4) add(k, 3, b, k % 8 ? 0.8 : 1); } },
+  '8th': { label: '8分', f: (b, ch, nx, len, add) => { for (let k = 0; k < len; k += 2) add(k, 1.6, b, k % 4 ? 0.75 : 1); } },
+  sync: { label: 'シンコペーション', f: (b, ch, nx, len, add) => { for (const [k, l, v, d] of [[0, 3, 1, 0], [3, 2, 0.8, 0], [6, 2, 0.85, 12], [10, 2, 0.8, 0], [12, 3, 0.9, 0]]) if (k < len) add(k, l, b + d, v); } },
+  octave: { label: 'オクターブ', f: (b, ch, nx, len, add) => { for (let k = 0; k < len; k += 2) add(k, 1.6, b + (k % 4 ? 12 : 0), k % 4 ? 0.8 : 1); } },
+  rootfifth: { label: 'ルートと5度', f: (b, ch, nx, len, add) => { add(0, Math.min(6, len), b, 1); if (len > 8) add(8, 6, b + (ch.iv[2] || 7), 0.85); } },
+  walking: {
+    label: 'ウォーキング', f: (b, ch, nx, len, add) => {
+      let nb = 36 + nx.bass;
+      if (nb - b > 6) nb -= 12;
+      const seq = len > 8 ? [b, b + ch.iv[1], b + (ch.iv[2] || 7), nb - 1] : [b, nb - 1];
+      seq.forEach((p, i) => add(i * 4, 3.4, p, i ? 0.8 : 1));
+    },
+  },
+  bossa: { label: 'ボサノバ', f: (b, ch, nx, len, add) => { const f5 = b + 7; for (const [k, l, v, p] of [[0, 5, 1, b], [6, 2, 0.75, f5], [8, 5, 0.9, f5], [14, 2, 0.75, b]]) if (k < len) add(k, l, p, v); } },
+  whole: { label: '伸ばす', f: (b, ch, nx, len, add) => add(0, len, b, 0.9) },
+  off: { label: 'なし', f: () => { } },
+};
+const EIGHTHS = [0, 2, 4, 6, 8, 10, 12, 14];
+const DRUMS = {
+  '8beat': { label: '8ビート', kick: [0, 8, 10], snare: [4, 12], hat: EIGHTHS },
+  pop: { label: 'ポップ', kick: [0, 3, 8, 10], snare: [4, 12], hat: EIGHTHS, v: { hat: 0.8 } },
+  rock: { label: 'ロック', kick: [0, 7, 8], snare: [4, 12], hat: EIGHTHS, v: { hat: 0.95 } },
+  four: { label: '4つ打ち', kick: [0, 4, 8, 12], snare: [4, 12], hat: [2, 6, 10, 14] },
+  disco: { label: 'ディスコ', kick: [0, 4, 8, 12], clap: [4, 12], ohat: [2, 6, 10, 14], hat: [0, 4, 8, 12], v: { hat: 0.6 } },
+  hiphop: { label: 'ヒップホップ', kick: [0, 7, 10], snare: [4, 12], hat: EIGHTHS, v: { hat: 0.6, kick: 0.9 } },
+  slow: { label: 'ゆったり', kick: [0, 10], snare: [8], hat: [0, 4, 8, 12] },
+  halftime: { label: 'ハーフタイム', kick: [0, 3, 11], snare: [8], hat: EIGHTHS, v: { hat: 0.55 } },
+  bossa: { label: 'ボサノバ', kick: [0, 6, 8, 14], rim: [0, 3, 6, 10, 13], hat: EIGHTHS, v: { hat: 0.45, kick: 0.7, rim: 0.7 } },
+  jazz: { label: 'ジャズ', ride: [0, 4, 6, 8, 12, 14], hat: [4, 12], kick: [0], v: { kick: 0.5, hat: 0.6 } },
+  epic: { label: '壮大（タム）', kick: [0, 8], tom: [0, 3, 6, 8, 11, 14], snare: [12], v: { tom: 0.9 } },
+  cozy: { label: 'かるい', kick: [0, 8], rim: [4, 12], hat: EIGHTHS, v: { hat: 0.45, kick: 0.7, rim: 0.8 } },
+  taiko: { label: '和太鼓', tom: [0, 6, 8], kick: [0, 8], rim: [12, 14], v: { rim: 0.6 } },
+  off: { label: 'なし' },
+};
+
+// ===== ジャンル =====
+// comp/bass/drums/flavor は候補。先頭が基本形で、「別のアレンジ」で候補から選び直す
+const GENRES = {
+  pop: { label: 'ポップ', comp: ['sync', 'block', 'arp', 'strum'], bass: ['sync', '8th', 'root'], drums: ['pop', '8beat'], flavor: ['add9', 'triad', 'seventh'], inst: { comp: 'epiano', bass: 'bass', lead: 'piano' }, fill: 0.5, extras: 'pop', trans: true },
+  rock: { label: 'ロック', comp: ['eighth', 'block', 'strum'], bass: ['8th', 'root'], drums: ['rock', '8beat'], flavor: ['power'], inst: { comp: 'dist', bass: 'bass', lead: 'dist' }, fill: 0.7, extras: 'rock' },
+  ballad: { label: 'バラード', comp: ['broken', 'arp', 'pad'], bass: ['rootfifth', 'whole'], drums: ['halftime', 'slow', 'off'], flavor: ['add9', 'seventh', 'triad'], inst: { comp: 'piano', bass: 'bass', lead: 'piano' }, layer: 'strings', fill: 0.4, extras: 'ballad', trans: true },
+  lofi: { label: 'Lo-fi・チル', comp: ['charleston', 'block', 'pad'], bass: ['rootfifth', 'sync'], drums: ['hiphop'], flavor: ['seventh'], inst: { comp: 'epiano', bass: 'bass', lead: 'epiano' }, swing: 0.45, fill: 0.2, extras: 'jazz' },
+  edm: { label: 'EDM', comp: ['offbeat', 'arp16', 'pad'], bass: ['octave', '8th'], drums: ['four', 'disco'], flavor: ['triad', 'add9'], inst: { comp: 'stab', bass: 'synthbass', lead: 'synth' }, layer: 'pad', fill: 0.7 },
+  jazz: { label: 'ジャズ', comp: ['charleston', 'block'], bass: ['walking'], drums: ['jazz'], flavor: ['seventh'], inst: { comp: 'epiano', bass: 'bass', lead: 'brass' }, swing: 0.6, fill: 0.3, extras: 'jazz' },
+  bossa: { label: 'ボサノバ', comp: ['bossa', 'strum'], bass: ['bossa', 'rootfifth'], drums: ['bossa'], flavor: ['seventh'], inst: { comp: 'pluck', bass: 'bass', lead: 'flute' }, fill: 0.2, extras: 'jazz' },
+  chip: { label: 'ゲーム（ピコピコ）', comp: ['arp16', 'offbeat', 'arp'], bass: ['8th', 'octave'], drums: ['8beat', 'four'], flavor: ['triad'], inst: { comp: 'square', bass: 'chipbass', lead: 'square' }, up: 12, fill: 0.6 },
+  epic: { label: '壮大（オーケストラ風）', comp: ['pad', 'eighth'], bass: ['whole', 'root'], drums: ['epic', 'halftime'], flavor: ['triad', 'power'], inst: { comp: 'strings', bass: 'bass', lead: 'brass' }, fill: 0.8, extras: 'epic' },
+  cozy: { label: 'ほのぼの', comp: ['bounce', 'arp', 'strum'], bass: ['rootfifth', 'root'], drums: ['cozy', 'off'], flavor: ['triad', 'add9'], inst: { comp: 'pluck', bass: 'bass', lead: 'bell' }, fill: 0.3, trans: true },
+  wa: { label: '和風', comp: ['arp', 'pad', 'broken'], bass: ['whole', 'rootfifth'], drums: ['taiko', 'off'], flavor: ['power'], inst: { comp: 'koto', bass: 'bass', lead: 'flute' }, fill: 0.5 },
+};
+// ジャンルごとに足すダイアトニック外のコード [主音からの半音数, 種類, なりやすさ]
+const EXTRAS = {
+  pop: { major: [[4, '7', 0.25], [10, '', 0.2]], minor: [] },
+  rock: { major: [[10, '', 0.45], [8, '', 0.35]], minor: [] },
+  ballad: { major: [[5, 'm', 0.3], [4, '7', 0.2]], minor: [] },
+  jazz: { major: [[2, '7', 0.3], [9, '7', 0.25]], minor: [[2, 'm7b5', 0.35]] },
+  epic: { major: [[8, '', 0.35], [10, '', 0.35]], minor: [] },
+};
+// 好まれるつながり（メジャーの度数）：王道進行など
+const TRANS = [[3, 4], [4, 2], [2, 5], [5, 3], [5, 1], [1, 4], [4, 0], [0, 5]];
+
+function newTrack(inst, auto = true) {
+  return { id: Math.random().toString(36).slice(2, 9), inst, notes: [], vol: 1, mute: false, solo: false, auto };
+}
+function genreStyle(g) {
+  const G = GENRES[g];
+  return { genre: g, comp: G.comp[0], bass: G.bass[0], drums: G.drums[0], flavor: G.flavor[0] };
+}
 function defaultSong() {
   return {
     title: '', bpm: 100, key: { tonic: 0, mode: 'major' }, bars: 8, chordRate: 1,
-    notes: [], chords: Array(8).fill(''),
-    style: { lead: 'piano', chord: 'block', bass: 'root', drums: '8beat' },
+    chords: Array(8).fill(''), seed: 0,
+    style: genreStyle('pop'),
+    tracks: [newTrack('piano')], cur: 0,
   };
 }
 let song = defaultSong();
-let rec = null;          // 直近の録音 { samples, sr, buffer, metro, bpm, metroOffset, track, disp, gridOffset }
+const recs = {};         // トラックごとの直近の録音 { samples, sr, buffer, metro, bpm, metroOffset, track, disp, gridOffset }
 let sel = null;          // 選択中の音符
 let cursorStep = 0;      // 再生開始位置
+const T = () => song.tracks[song.cur];
+const curRec = () => recs[T().id];
+const anySolo = (s = song) => s.tracks.some(t => t.solo);
+const audible = (t, s = song) => (anySolo(s) ? t.solo : !t.mute);
+const songEnd = (s = song) => s.tracks.reduce((a, t) => t.notes.reduce((b, n) => Math.max(b, n.s + n.l), a), 0);
 
 // ===== コード =====
 const QUAL = {
   '': [0, 4, 7], 'm': [0, 3, 7], '7': [0, 4, 7, 10], 'M7': [0, 4, 7, 11], 'maj7': [0, 4, 7, 11],
   'm7': [0, 3, 7, 10], 'mM7': [0, 3, 7, 11], 'dim': [0, 3, 6], 'dim7': [0, 3, 6, 9], 'm7-5': [0, 3, 6, 10], 'm7b5': [0, 3, 6, 10],
-  'sus4': [0, 5, 7], 'sus2': [0, 2, 7], '7sus4': [0, 5, 7, 10], 'aug': [0, 4, 8], 'add9': [0, 4, 7, 14],
+  'sus4': [0, 5, 7], 'sus2': [0, 2, 7], '7sus4': [0, 5, 7, 10], 'aug': [0, 4, 8], 'add9': [0, 4, 7, 14], 'madd9': [0, 3, 7, 14],
   '6': [0, 4, 7, 9], 'm6': [0, 3, 7, 9], '9': [0, 4, 7, 10, 14], 'M9': [0, 4, 7, 11, 14], 'm9': [0, 3, 7, 10, 14],
 };
 const PCN = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
@@ -65,39 +212,64 @@ function transposeChord(name, d) {
 function diatonic(key) {
   const sc = SCALES[key.mode];
   const q = key.mode === 'major' ? ['', 'm', 'm', '', '', 'm', 'dim'] : ['m', 'dim', '', 'm', 'm', '', ''];
-  const list = sc.map((iv, i) => ({ name: NN[pcOf(key.tonic + iv)] + q[i], deg: i }));
-  if (key.mode === 'minor') list.push({ name: NN[pcOf(key.tonic + 7)], deg: 4, harmonic: true }); // 和声的短音階の V
+  const list = sc.map((iv, i) => ({ name: NN[pcOf(key.tonic + iv)] + q[i], root: pcOf(key.tonic + iv), q: q[i], deg: i }));
+  if (key.mode === 'minor') list.push({ name: NN[pcOf(key.tonic + 7)], root: pcOf(key.tonic + 7), q: '', deg: 4, harmonic: true }); // 和声的短音階の V
   return list;
+}
+// ダイアトニックの 7th
+function seventhOf(c, key) {
+  if (c.q === 'dim') return NN[c.root] + 'm7b5';
+  const sc = SCALES[key.mode], sev = c.harmonic ? 10 : pcOf(sc[(c.deg + 6) % 7] - sc[c.deg]);
+  if (c.q === '') return NN[c.root] + (sev === 11 ? 'maj7' : '7');
+  return NN[c.root] + (sev === 10 ? 'm7' : 'm');
+}
+// ジャンルの響き（7th・add9 など）をコード名に反映
+function flavorName(c, key, flavor) {
+  if (c.extra) return c.name;
+  if (flavor === 'seventh') return seventhOf(c, key);
+  if (flavor === 'add9' && !c.harmonic) {
+    const sc = SCALES[key.mode];
+    if (pcOf(sc[(c.deg + 1) % 7] - sc[c.deg]) === 2 && [0, 3, 5].includes(c.deg)) return NN[c.root] + (c.q === 'm' ? 'madd9' : 'add9');
+  }
+  return c.name;
 }
 function scalePcs(key) {
   const s = SCALES[key.mode].map(i => pcOf(i + key.tonic));
   if (key.mode === 'minor') s.push(pcOf(key.tonic + 11)); // 導音も許す
   return s;
 }
+// コードを決めるときに見る音（メロディのトラック。なければベース）
+function harmonyNotes(s = song) {
+  const mel = s.tracks.filter(t => roleOf(t.inst) === 'melody' && audible(t, s)).flatMap(t => t.notes);
+  return mel.length ? mel : s.tracks.filter(t => roleOf(t.inst) === 'bass').flatMap(t => t.notes);
+}
 
-// メロディから各区間のコードを推定（ダイアトニックの中から一番合うもの）
-function estimateChords() {
-  const segLen = SPB / song.chordRate, n = song.bars * song.chordRate;
-  const prior = song.key.mode === 'major' ? [1, 0.5, 0.3, 0.9, 0.9, 0.7, 0] : [1, 0, 0.6, 0.8, 0.4, 0.8, 0.7];
-  const cands = diatonic(song.key).filter(c => !c.name.endsWith('dim')).map(c => ({
-    ...c, ch: parseChord(c.name), pr: c.harmonic ? 0.9 : prior[c.deg],
-  }));
-  const lastNote = song.notes.reduce((a, x) => Math.max(a, x.s + x.l), 0);
+// メロディから各区間のコードを推定。rng を渡すと、合う候補の中からばらつかせて選ぶ（別のアレンジ用）
+function estimateChords(rng = null) {
+  const segLen = SPB / song.chordRate, n = song.bars * song.chordRate, key = song.key;
+  const G = GENRES[song.style.genre] || GENRES.pop;
+  const prior = key.mode === 'major' ? [1, 0.5, 0.3, 0.9, 0.9, 0.7, 0] : [1, 0, 0.6, 0.8, 0.4, 0.8, 0.7];
+  const cands = diatonic(key).filter(c => c.q !== 'dim').map(c => ({ ...c, ch: parseChord(c.name), pr: c.harmonic ? 0.9 : prior[c.deg] }));
+  for (const [iv, q, pr] of ((EXTRAS[G.extras] || {})[key.mode] || [])) {
+    const name = NN[pcOf(key.tonic + iv)] + q;
+    cands.push({ name, ch: parseChord(name), pr, extra: true, deg: -1 });
+  }
+  const notes = harmonyNotes();
+  const lastNote = notes.reduce((a, x) => Math.max(a, x.s + x.l), 0);
   const lastSeg = Math.max(0, Math.ceil(lastNote / segLen) - 1);
   const out = [];
   let prev = null;
   for (let i = 0; i < n; i++) {
     const a = i * segLen, b = a + segLen, hist = new Array(12).fill(0);
     let total = 0;
-    for (const nt of song.notes) {
+    for (const nt of notes) {
       const ov = Math.min(b, nt.s + nt.l) - Math.max(a, nt.s);
       if (ov <= 0) continue;
       const w = ov * (nt.s >= a && nt.s % 4 === 0 ? 1.4 : 1); // 拍頭の音を重視
       hist[pcOf(nt.p)] += w; total += w;
     }
-    if (total === 0) { out.push(i > lastSeg ? '' : (prev || cands[0].name)); continue; }
-    let best = null, bs = -Infinity;
-    for (const c of cands) {
+    if (total === 0) { out.push(i > lastSeg ? '' : prev ? out[out.length - 1] : flavorName(cands[0], key, song.style.flavor)); continue; }
+    const scored = cands.map(c => {
       const tones = c.ch.iv.map(iv => pcOf(c.ch.root + iv));
       let s = 0;
       for (let pc = 0; pc < 12; pc++) {
@@ -106,10 +278,20 @@ function estimateChords() {
       }
       s += c.pr * 0.35 * total;
       if ((i === 0 || i === lastSeg) && c.deg === 0 && !c.harmonic) s += 0.4 * total;
-      if (c.name === prev) s += 0.05 * total;
-      if (s > bs) { bs = s; best = c; }
+      if (prev && c.name === prev.name) s += 0.05 * total;
+      if (G.trans && key.mode === 'major' && prev && TRANS.some(([x, y]) => x === prev.deg && y === c.deg)) s += 0.15 * total;
+      return { c, s };
+    });
+    const best = scored.reduce((x, y) => (y.s > x.s ? y : x));
+    let pick = best;
+    if (rng) {                       // 一番いいものに近い候補ほど選ばれやすい
+      const T0 = 0.18 * total, pool = scored.filter(x => x.s >= best.s - 0.6 * total);
+      const w = pool.map(x => Math.exp((x.s - best.s) / T0)), sum = w.reduce((p, q) => p + q);
+      let r = rng() * sum;
+      pick = pool[pool.length - 1];
+      for (let k = 0; k < pool.length; k++) if ((r -= w[k]) <= 0) { pick = pool[k]; break; }
     }
-    out.push(best.name); prev = best.name;
+    out.push(flavorName(pick.c, key, song.style.flavor)); prev = pick.c;
   }
   return out;
 }
@@ -275,8 +457,60 @@ function readOpts() {
   };
 }
 
-function transcribe() {
-  const tr = rec.track, opt = readOpts(), n = tr.midi.length;
+// ===== 口ドラム（ボイスパーカッション）の解析 =====
+// 音の立ち上がりを拾い、こもった低い音＝キック、シャッ・ツッと高い音＝ハイハット、そのあいだ＝スネア に分ける
+function analyzeDrums(x, sr, sens) {
+  const hop = Math.round(sr / 200), win = Math.round(sr * 0.01), n = Math.max(0, Math.floor((x.length - win) / hop));
+  const e = new Float32Array(n);
+  let peak = 0;
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    for (let j = i * hop, k = j + win; j < k; j++) s += x[j] * x[j];
+    e[i] = Math.sqrt(s / win);
+    if (e[i] > peak) peak = e[i];
+  }
+  if (!peak) return [];
+  const sorted = Float32Array.from(e).sort(), floor = sorted[Math.floor(n * 0.1)] || 0;
+  const gate = Math.max(floor * 4, peak * sens, 0.002);
+  const a = Math.exp(-2 * Math.PI * 250 / sr), a2 = Math.exp(-2 * Math.PI * 2000 / sr), out = [];
+  let last = -1e9;
+  for (let i = 1; i < n; i++) {
+    if (e[i] < gate || i - last < 12) continue;          // 60ms 以内の連打は 1つ
+    let mn = Infinity;
+    for (let j = Math.max(0, i - 8); j < i; j++) mn = Math.min(mn, e[j]);
+    if (e[i] < mn * 2.2 + gate * 0.3) continue;          // 立ち上がりでない
+    last = i;
+    let pk = e[i];
+    for (let j = i; j < Math.min(n, i + 8); j++) pk = Math.max(pk, e[j]);
+    // 立ち上がりから 50ms の音色
+    const s0 = i * hop, s1 = Math.min(x.length, s0 + Math.round(sr * 0.05));
+    let amp = 0;
+    for (let j = s0; j < s1; j++) amp = Math.max(amp, Math.abs(x[j]));
+    const th = amp * 0.1;                                // 小さな雑音の揺れは数えない（ヒステリシス）
+    let zc = 0, tot = 0, low = 0, mid = 0, lp = 0, lp2 = 0, sg = 0;
+    for (let j = s0; j < s1; j++) {
+      const v = x[j], ns = v > th ? 1 : v < -th ? -1 : sg;
+      if (ns !== sg && sg !== 0) zc++;
+      sg = ns;
+      lp = a * lp + (1 - a) * v; lp2 = a2 * lp2 + (1 - a2) * v;
+      tot += v * v; low += lp * lp; mid += lp2 * lp2;
+    }
+    const zcr = zc / ((s1 - s0) / sr), lowR = tot ? low / tot : 0, midR = tot ? mid / tot : 0;
+    // 低くこもっている（揺れが遅い・250Hz 以下が大半）→ キック、2kHz 以下がほとんどない（ツッ）→ ハイハット、それ以外（カッ）→ スネア
+    const kind = zcr < 600 || lowR > 0.6 ? 'kick' : midR < 0.2 ? 'hat' : 'snare';
+    out.push({ t: s0 / sr, kind, v: pk / peak, zcr, lowR, midR });
+  }
+  return out;
+}
+
+function transcribe(ti = song.cur) {
+  const t = song.tracks[ti], r = recs[t.id];
+  if (!r) return false;
+  const role = roleOf(t.inst), opt = readOpts();
+  const others = song.tracks.some((u, j) => j !== ti && u.notes.length);
+  if (role === 'drums') return transcribeDrums(ti, t, r, opt, others);
+  if (!r.track) r.track = analyze(r.samples, r.sr);
+  const tr = r.track, n = tr.midi.length;
   if (!n) { msg('録音が短すぎます'); return false; }
   const sorted = Float32Array.from(tr.rms).sort();
   const pct = q => sorted[Math.min(n - 1, Math.floor(q * n))];
@@ -300,7 +534,7 @@ function transcribe() {
   if (!segs.length) { msg('音程を拾えませんでした。もう少し大きめの声か「敏感」で試してください'); return false; }
 
   pushUndo();
-  const key = opt.autoKey ? detectKey(segs) : song.key;
+  const key = opt.autoKey && !others ? detectKey(segs) : song.key;
   const sc = scalePcs(key);
   for (const s of segs) {
     let p = Math.round(s.p);
@@ -310,26 +544,59 @@ function transcribe() {
     }
     s.q = p;
   }
-  const onsets = segs.map(s => s.t0);
-  let bpm, off;
-  if (rec.metro) { bpm = rec.recBpm; off = rec.metroOffset; }
-  else { bpm = opt.autoBpm ? estimateBpm(onsets) : song.bpm; off = gridOffsetFor(onsets, bpm); }
-  rec.disp = mf; rec.bpm = bpm; rec.gridOffset = off;
+  const { bpm, off } = gridFor(r, segs.map(s => s.t0), opt, others);
+  let notes = quantize(segs, off, bpm, opt.q, r.metro);
+  // ベースは低い音域へ（鼻歌はふつう 1〜2オクターブ上で歌うので）
+  let shift = 0;
+  if (role === 'bass' && notes.length) shift = -12 * Math.round((median(notes.map(x => x.p)) - 45) / 12);
+  notes.forEach(x => (x.p = clamp(x.p + shift, LOW, HIGH)));
+  r.disp = shift ? mf.map(x => x + shift) : mf;
 
-  song.bpm = bpm; song.key = key; song.chordRate = opt.rate;
-  song.notes = quantize(segs, off, bpm, opt.q, rec.metro);
-  const end = song.notes.reduce((a, x) => Math.max(a, x.s + x.l), 0);
-  song.bars = Math.max(4, Math.ceil(end / SPB));
-  song.chords = estimateChords();
+  song.bpm = bpm; song.key = key;
+  if (!others) song.chordRate = opt.rate;
+  t.notes = notes;
+  const end = songEnd();
+  song.bars = Math.max(others ? song.bars : 4, Math.ceil(end / SPB));
+  fitChords();
+  const otherMelody = song.tracks.some((u, j) => j !== ti && roleOf(u.inst) === 'melody' && u.notes.length);
+  if (!others || (role === 'melody' && !otherMelody)) song.chords = estimateChords();
   sel = null;
-  if (song.notes.length) {
-    const mid = median(song.notes.map(x => x.p));
-    view.sy = (HIGH - mid) * view.row - (H - HH) / 2;
-    view.sx = 0;
-  }
+  centerView();
   cursorStep = 0;
   syncUI(); save(); clampView(); draw();
-  msg(`${song.notes.length} 音に変換しました（BPM ${bpm} ／ キー ${keyName(key)}）。おかしいところはドラッグで直せます`);
+  msg(`トラック${ti + 1}（${INSTS[t.inst].label}）：${notes.length} 音に変換しました（BPM ${bpm} ／ キー ${keyName(key)}）。おかしいところはドラッグで直せます`);
+  return true;
+}
+// テンポとグリッドの位置。メトロノームあり／重ね録りなら録音時の値、なければ推定
+function gridFor(r, onsets, opt, others) {
+  let bpm, off;
+  if (r.metro) { bpm = r.recBpm; off = r.metroOffset; }
+  else { bpm = opt.autoBpm && !others ? estimateBpm(onsets) : song.bpm; off = gridOffsetFor(onsets, bpm); }
+  r.bpm = bpm; r.gridOffset = off;
+  return { bpm, off };
+}
+function transcribeDrums(ti, t, r, opt, others) {
+  const hitsAll = analyzeDrums(r.samples, r.sr, opt.sens);
+  if (hitsAll.length < 2) { msg('音を拾えませんでした。「ドゥ（キック）」「カッ（スネア）」「ツ（ハイハット）」をはっきり、少し大きめに'); return false; }
+  pushUndo();
+  const { bpm, off } = gridFor(r, hitsAll.map(h => h.t), opt, others);
+  const sps = bpm / 60 * 4, q = Math.min(opt.q, 2);
+  let ns = hitsAll.map(h => ({ s: Math.round((h.t - off) * sps / q) * q, l: 1, p: DRUM_NOTE[h.kind] }));
+  if (r.metro) ns = ns.filter(x => x.s >= 0);
+  else {
+    const mn = Math.min(...ns.map(x => x.s));
+    if (mn < 0) { const sh = Math.ceil(-mn / 4) * 4; ns.forEach(x => (x.s += sh)); }
+  }
+  const seen = new Set();
+  t.notes = ns.filter(x => { const k = x.s + ':' + x.p; if (seen.has(k)) return false; seen.add(k); return true; }).sort((a, b) => a.s - b.s);
+  r.disp = null;
+  song.bpm = bpm;
+  song.bars = Math.max(others ? song.bars : 4, Math.ceil(songEnd() / SPB));
+  fitChords();
+  sel = null; centerView(); cursorStep = 0;
+  syncUI(); save(); clampView(); draw();
+  const cnt = k => t.notes.filter(x => x.p === DRUM_NOTE[k]).length;
+  msg(`トラック${ti + 1}（ドラム）：キック ${cnt('kick')}・スネア ${cnt('snare')}・ハイハット ${cnt('hat')} に変換しました（BPM ${bpm}）。違う音はドラッグで上下に動かせます`);
   return true;
 }
 
@@ -337,13 +604,15 @@ async function loadRecording(samples, sr, metro, recBpm, metroOffset) {
   const c = ensureAudio();
   const buffer = c.createBuffer(1, samples.length, sr);
   buffer.copyToChannel(samples, 0);
-  rec = { samples, sr, buffer, metro, recBpm, metroOffset };
+  const r = recs[T().id] = { samples, sr, buffer, metro, recBpm, metroOffset };
   msg('解析中…');
-  await new Promise(r => setTimeout(r, 30));
-  const t = performance.now();
-  rec.track = analyze(samples, sr);
-  console.log(`analyze ${(samples.length / sr).toFixed(1)}s audio in ${(performance.now() - t).toFixed(0)}ms`);
-  if (transcribe()) $('overlay').checked = true;
+  await new Promise(res => setTimeout(res, 30));
+  if (roleOf(T().inst) !== 'drums') {
+    const t0 = performance.now();
+    r.track = analyze(samples, sr);
+    console.log(`analyze ${(samples.length / sr).toFixed(1)}s audio in ${(performance.now() - t0).toFixed(0)}ms`);
+  }
+  return transcribe();
 }
 
 // ===== 録音 =====
@@ -377,14 +646,20 @@ async function startRec() {
   const src = c.createMediaStreamSource(stream), node = new AudioWorkletNode(c, 'rec-proc'), sink = c.createGain();
   sink.gain.value = 0;
   src.connect(node); node.connect(sink).connect(c.destination);
-  const metro = $('metro').checked, beat = 60 / song.bpm;
-  const r = recState = { stream, src, node, chunks: [], firstT: null, metro, bpm: song.bpm, ring: new Float32Array(4096), d: new Float32Array(TAU_MAX + 2) };
-  if (metro) {
+  // ほかのトラックがあるときは重ね録り：テンポを固定して、ほかのトラックを鳴らしながら録る
+  const overdub = song.tracks.some((u, j) => j !== song.cur && u.notes.length);
+  const metroOn = $('metro').checked, grid = metroOn || overdub, beat = 60 / song.bpm;
+  const r = recState = {
+    stream, src, node, chunks: [], firstT: null, metro: grid, overdub, bpm: song.bpm, drums: roleOf(T().inst) === 'drums',
+    ring: new Float32Array(4096), d: new Float32Array(TAU_MAX + 2),
+  };
+  if (grid) {
     const t0 = c.currentTime + 0.3;
     r.gridZero = t0 + 4 * beat; r.nextClick = t0; r.clickN = 0;
     r.clickTimer = setInterval(() => {
-      while (r.nextClick < c.currentTime + 0.2) { click(c, r.nextClick, r.clickN % 4 === 0); r.nextClick += beat; r.clickN++; }
+      while (r.nextClick < c.currentTime + 0.2 && (metroOn || r.clickN < 4)) { click(c, r.nextClick, r.clickN % 4 === 0); r.nextClick += beat; r.clickN++; }
     }, 25);
+    if (overdub) play({ start: 0, at: r.gridZero, exclude: song.cur, once: true });
   }
   node.port.onmessage = e => {
     const { t, data } = e.data;
@@ -405,7 +680,7 @@ function livePitch(r, t, data) {
   for (let i = st; i < st + WIN; i++) e += x[i] * x[i];
   const level = Math.sqrt(e / WIN);
   r.level = level;
-  const f = level > 0.01 ? yin(x, st, WIN, TAU_MIN, TAU_MAX, r.d, FS) : null;
+  const f = level > 0.01 && !r.drums ? yin(x, st, WIN, TAU_MIN, TAU_MAX, r.d, FS) : null;
   const sps = song.bpm / 60 * 4;
   const step = ((r.metro ? t - r.gridZero : t - r.firstT)) * sps;
   r.cur = f ? 69 + 12 * Math.log2(f / 440) : null;
@@ -414,14 +689,14 @@ function livePitch(r, t, data) {
 function recAnim() {
   const r = recState;
   if (!r) return;
-  const now = ctx.currentTime;
-  if (r.metro && now < r.gridZero) msg(`カウント ${Math.min(4, Math.floor((now - (r.gridZero - 4 * 60 / r.bpm)) / (60 / r.bpm)) + 1)} / 4 … 次の小節頭から歌ってください`);
+  const now = ctx.currentTime, who = `トラック${song.cur + 1}（${INSTS[T().inst].label}）`;
+  if (r.metro && now < r.gridZero) msg(`カウント ${Math.min(4, Math.floor((now - (r.gridZero - 4 * 60 / r.bpm)) / (60 / r.bpm)) + 1)} / 4 … 次の小節頭から${r.drums ? '口でドラムを' : '歌って'}ください → ${who}${r.overdub ? '　※ほかのトラックが鳴ります。ヘッドホン推奨' : ''}`);
   else {
     const sec = r.metro ? now - r.gridZero : (r.firstT === null ? 0 : now - r.firstT);
-    msg(`● 録音中 ${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}　${r.cur ? noteName(Math.round(r.cur)) : ''}　（もう一度押すと止めて変換）`);
+    msg(`● 録音中 ${who} ${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}　${r.cur ? noteName(Math.round(r.cur)) : ''}　（もう一度押すと止めて変換）`);
   }
   const last = liveTrail[liveTrail.length - 1];
-  if (last && xOf(last.step) > W - 80) view.sx += (W - KW) * 0.6;
+  if (!player && last && xOf(last.step) > W - 80) view.sx += (W - KW) * 0.6;
   draw();
   requestAnimationFrame(recAnim);
 }
@@ -429,6 +704,7 @@ async function stopRec() {
   const r = recState;
   recState = null;
   clearInterval(r.clickTimer);
+  if (player && player.once) stop();
   r.node.port.onmessage = null;
   r.src.disconnect(); r.node.disconnect();
   r.stream.getTracks().forEach(t => t.stop());
@@ -483,16 +759,25 @@ function ensureAudio() {
   if (ctx.state === 'suspended') ctx.resume();
   return ctx;
 }
-const noiseCache = new WeakMap();
+const noiseCache = new WeakMap(), distCache = new WeakMap();
 function noise(c) {
   let b = noiseCache.get(c);
   if (!b) {
-    b = c.createBuffer(1, c.sampleRate, c.sampleRate);
+    b = c.createBuffer(1, c.sampleRate * 2, c.sampleRate);
     const d = b.getChannelData(0);
     for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
     noiseCache.set(c, b);
   }
   return b;
+}
+function distCurve(c) {
+  let cv = distCache.get(c);
+  if (!cv) {
+    cv = new Float32Array(1024);
+    for (let i = 0; i < cv.length; i++) cv[i] = Math.tanh(6 * (i / 511.5 - 1));
+    distCache.set(c, cv);
+  }
+  return cv;
 }
 function tone(c, out, t, dur, midi, vel, kind) {
   const f = hz(midi), g = c.createGain(), srcs = [];
@@ -505,21 +790,52 @@ function tone(c, out, t, dur, midi, vel, kind) {
     else { const gg = c.createGain(); gg.gain.value = gain; o.connect(gg).connect(dest); }
     return o;
   };
-  const lowpass = fr => { const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = fr; lp.connect(g); return lp; };
+  const filt = (fr, q = 0.7) => { const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = fr; lp.Q.value = q; lp.connect(g); return lp; };
   let a = 0.01, peak = 0.3, sus = 0.7, dec = 0.2, rel = 0.12;
   switch (kind) {
-    case 'piano': osc('triangle', f); osc('sine', f * 2, 0.3); a = 0.004; peak = 0.34; sus = 0; dec = 1.4; rel = 0.15; break;
-    case 'synth': { const lp = lowpass(Math.min(9000, f * 6)); osc('sawtooth', f, 0.6, -6, lp); osc('square', f, 0.3, 6, lp); peak = 0.2; sus = 0.8; rel = 0.1; break; }
-    case 'strings': { const lp = lowpass(1800 + f); osc('sawtooth', f, 0.5, -8, lp); osc('sawtooth', f, 0.5, 8, lp); a = 0.14; peak = 0.17; sus = 0.9; rel = 0.35; break; }
+    case 'synth': { const lp = filt(Math.min(9000, f * 6)); osc('sawtooth', f, 0.6, -6, lp); osc('square', f, 0.3, 6, lp); peak = 0.2; sus = 0.8; rel = 0.1; break; }
+    case 'strings': { const lp = filt(1800 + f); osc('sawtooth', f, 0.5, -8, lp); osc('sawtooth', f, 0.5, 8, lp); a = 0.14; peak = 0.17; sus = 0.9; rel = 0.35; break; }
     case 'flute': {
       const o = osc('sine', f); osc('triangle', f * 2, 0.06);
       const lfo = c.createOscillator(), lg = c.createGain();
       lfo.frequency.value = 5.2; lg.gain.value = f * 0.006; lfo.connect(lg).connect(o.frequency); srcs.push(lfo);
       a = 0.05; peak = 0.3; sus = 0.85; rel = 0.12; break;
     }
-    case 'keys': osc('sine', f); osc('triangle', f, 0.3); osc('sine', f * 4, 0.05); a = 0.004; peak = 0.16; sus = 0; dec = 1.0; rel = 0.2; break;
-    case 'pad': { const lp = lowpass(1400 + f * 0.5); osc('sawtooth', f, 0.5, -10, lp); osc('sawtooth', f, 0.5, 10, lp); a = 0.3; peak = 0.08; sus = 0.9; rel = 0.5; break; }
-    case 'bass': { const lp = lowpass(700); osc('triangle', f, 1, 0, lp); osc('sawtooth', f, 0.35, 0, lp); a = 0.005; peak = 0.42; sus = 0.6; dec = 0.3; rel = 0.08; break; }
+    case 'keys': case 'epiano': osc('sine', f); osc('triangle', f, 0.3); osc('sine', f * 4, 0.05); a = 0.004; peak = 0.16; sus = 0; dec = 1.0; rel = 0.2; break;
+    case 'organ': osc('sine', f); osc('sine', f * 2, 0.5); osc('sine', f * 3, 0.3); osc('sine', f * 4, 0.15); a = 0.01; peak = 0.11; sus = 1; rel = 0.08; break;
+    case 'pad': { const lp = filt(1400 + f * 0.5); osc('sawtooth', f, 0.5, -10, lp); osc('sawtooth', f, 0.5, 10, lp); a = 0.3; peak = 0.08; sus = 0.9; rel = 0.5; break; }
+    case 'pluck': {
+      const lp = filt(Math.min(12000, f * 10));
+      lp.frequency.setValueAtTime(Math.min(12000, f * 10), t); lp.frequency.exponentialRampToValueAtTime(Math.max(200, f * 1.5), t + 0.6);
+      osc('sawtooth', f, 0.4, 0, lp); osc('triangle', f, 0.8, 0, lp); a = 0.002; peak = 0.28; sus = 0; dec = 1.2; rel = 0.15; break;
+    }
+    case 'dist': {
+      const lp = filt(3200), ws = c.createWaveShaper(), pre = c.createGain();
+      ws.curve = distCurve(c); ws.connect(lp); pre.connect(ws);
+      osc('sawtooth', f, 0.5, -7, pre); osc('sawtooth', f, 0.5, 7, pre); osc('square', f / 2, 0.3, 0, pre);
+      a = 0.005; peak = 0.1; sus = 0.85; rel = 0.08; break;
+    }
+    case 'stab': { const lp = filt(2600); [-12, 0, 12].forEach(d => osc('sawtooth', f, 0.35, d, lp)); a = 0.004; peak = 0.15; sus = 0.25; dec = 0.25; rel = 0.08; break; }
+    case 'brass': {
+      const lp = filt(f * 1.2);
+      lp.frequency.setValueAtTime(f * 1.2, t); lp.frequency.linearRampToValueAtTime(Math.min(8000, f * 6), t + 0.08);
+      osc('sawtooth', f, 0.6, -4, lp); osc('sawtooth', f, 0.6, 4, lp); a = 0.05; peak = 0.17; sus = 0.8; rel = 0.12; break;
+    }
+    case 'bell': osc('sine', f); osc('sine', f * 2.76, 0.35); osc('sine', f * 5.4, 0.15); a = 0.002; peak = 0.24; sus = 0; dec = 1.3; rel = 0.3; break;
+    case 'square': osc('square', f, 0.6); a = 0.004; peak = 0.12; sus = 0.75; rel = 0.05; break;
+    case 'koto': {
+      const o = osc('triangle', f); osc('sine', f * 2, 0.4); osc('sine', f * 3, 0.15);
+      o.frequency.setValueAtTime(f * 1.02, t); o.frequency.exponentialRampToValueAtTime(f, t + 0.05);
+      a = 0.002; peak = 0.3; sus = 0; dec = 1.1; rel = 0.2; break;
+    }
+    case 'bass': { const lp = filt(700); osc('triangle', f, 1, 0, lp); osc('sawtooth', f, 0.35, 0, lp); a = 0.005; peak = 0.42; sus = 0.6; dec = 0.3; rel = 0.08; break; }
+    case 'synthbass': {
+      const lp = filt(f * 8, 6);
+      lp.frequency.setValueAtTime(f * 8, t); lp.frequency.exponentialRampToValueAtTime(f * 2, t + 0.2);
+      osc('sawtooth', f, 0.7, 0, lp); osc('square', f / 2, 0.4, 0, lp); a = 0.004; peak = 0.28; sus = 0.7; dec = 0.25; rel = 0.06; break;
+    }
+    case 'chipbass': osc('triangle', f); a = 0.004; peak = 0.45; sus = 0.8; rel = 0.04; break;
+    default: osc('triangle', f); osc('sine', f * 2, 0.3); a = 0.004; peak = 0.34; sus = 0; dec = 1.4; rel = 0.15; // piano
   }
   peak *= vel;
   const p = g.gain;
@@ -534,24 +850,34 @@ function drum(c, out, t, kind, vel) {
   const g = c.createGain();
   g.connect(out);
   const env = (peak, len) => { g.gain.setValueAtTime(peak * vel, t); g.gain.exponentialRampToValueAtTime(0.0001, t + len); };
-  if (kind === 'kick') {
-    const o = c.createOscillator();
-    o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.14);
-    env(0.9, 0.32); o.connect(g); o.start(t); o.stop(t + 0.35);
-  } else {
+  const nz = (type, fr, q, len) => {
     const n = c.createBufferSource(), f = c.createBiquadFilter();
-    n.buffer = noise(c);
-    if (kind === 'hat') { f.type = 'highpass'; f.frequency.value = 7500; env(0.18, 0.05); }
-    else {
-      f.type = 'bandpass'; f.frequency.value = 1800; f.Q.value = 0.7; env(0.45, 0.17);
-      const o = c.createOscillator(), og = c.createGain();
-      o.type = 'triangle'; o.frequency.value = 190;
-      og.gain.setValueAtTime(0.25 * vel, t); og.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
-      o.connect(og).connect(out); o.start(t); o.stop(t + 0.1);
+    n.buffer = noise(c); f.type = type; f.frequency.value = fr; f.Q.value = q;
+    n.connect(f).connect(g); n.start(t, Math.random() * 0.5); n.stop(t + len);
+  };
+  const ton = (type, f0, f1, len, peak) => {
+    const o = c.createOscillator(), og = c.createGain();
+    o.type = type; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + len * 0.6);
+    og.gain.setValueAtTime(peak * vel, t); og.gain.exponentialRampToValueAtTime(0.0001, t + len);
+    o.connect(og).connect(out); o.start(t); o.stop(t + len + 0.02);
+  };
+  switch (kind) {
+    case 'kick': ton('sine', 140, 42, 0.32, 0.9); break;
+    case 'snare': env(0.45, 0.17); nz('bandpass', 1800, 0.7, 0.3); ton('triangle', 190, 180, 0.09, 0.25); break;
+    case 'hat': env(0.18, 0.05); nz('highpass', 7500, 0.7, 0.1); break;
+    case 'ohat': env(0.15, 0.32); nz('highpass', 7000, 0.7, 0.4); break;
+    case 'ride': env(0.1, 0.45); nz('bandpass', 7000, 1.5, 0.5); ton('sine', 3200, 3150, 0.3, 0.03); break;
+    case 'crash': env(0.2, 1.3); nz('highpass', 4000, 0.5, 1.4); break;
+    case 'clap': {
+      [0, 0.012, 0.024].forEach(d => g.gain.setValueAtTime(0.4 * vel, t + d));
+      g.gain.setValueAtTime(0.4 * vel, t + 0.03); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+      nz('bandpass', 1300, 1, 0.25); break;
     }
-    n.connect(f).connect(g); n.start(t, Math.random() * 0.5); n.stop(t + 0.3);
+    case 'rim': env(0.3, 0.04); nz('bandpass', 2500, 2, 0.06); ton('triangle', 820, 800, 0.04, 0.25); break;
+    case 'tom': ton('sine', 190, 85, 0.4, 0.75); env(0.08, 0.1); nz('lowpass', 900, 0.7, 0.12); break;
   }
 }
+const drumKind = p => DRUM_KIT[snapDrum(p)];
 function click(c, t, accent) {
   const o = c.createOscillator(), g = c.createGain();
   o.frequency.value = accent ? 1600 : 1100;
@@ -560,53 +886,72 @@ function click(c, t, accent) {
 }
 
 // ===== 伴奏づけ（再生・MIDI・WAV で共通） =====
-const DRUM_PAT = {
-  '8beat': { kick: [0, 8, 10], snare: [4, 12], hat: [0, 2, 4, 6, 8, 10, 12, 14] },
-  four: { kick: [0, 4, 8, 12], snare: [4, 12], hat: [2, 6, 10, 14] },
-  slow: { kick: [0, 10], snare: [8], hat: [0, 4, 8, 12] },
-};
-function voicing(ch) {
-  return ch.iv.map(iv => { let m = 48 + pcOf(ch.root + iv); while (m < 55) m += 12; return m; }).sort((a, b) => a - b);
+function voicing(ch, G, flavor) {
+  if (flavor === 'power') { let r = 40 + pcOf(ch.root); if (r > 47) r -= 12; return [r, r + 7, r + 12].map(p => p + 12); }
+  return ch.iv.map(iv => { let m = 48 + pcOf(ch.root + iv); while (m < 55) m += 12; return m + (G.up || 0); }).sort((a, b) => a - b);
 }
-function arrange(s) {
-  const ev = [], st = s.style, segLen = SPB / s.chordRate;
-  for (const n of s.notes) ev.push({ s: n.s, l: n.l, p: n.p, v: 0.9, part: 'lead' });
-  for (let i = 0; i < s.bars * s.chordRate; i++) {
-    const ch = parseChord(s.chords[i]);
-    if (!ch) continue;
-    const a = i * segLen, vo = voicing(ch);
-    if (st.chord === 'pad') vo.forEach(p => ev.push({ s: a, l: segLen, p, v: 1, part: 'pad' }));
-    else if (st.chord === 'block') for (let k = 0; k < segLen; k += 4) vo.forEach(p => ev.push({ s: a + k, l: 3, p, v: k % 8 ? 0.8 : 1, part: 'keys' }));
-    else if (st.chord === 'arp') {
-      const seq = [...vo, vo[0] + 12], order = [0, 1, 2, 3, 2, 1];
-      for (let k = 0; k < segLen; k += 2) ev.push({ s: a + k, l: 2, p: seq[order[(k / 2) % order.length] % seq.length], v: 1, part: 'keys' });
+// opt.exclude：重ね録り中のトラック（そのトラックと、同じ役割の自動伴奏は鳴らさない）
+function arrange(s, opt = {}) {
+  const ev = [], st = s.style, G = GENRES[st.genre] || GENRES.pop, segLen = SPB / s.chordRate;
+  const solo = anySolo(s), exRole = opt.exclude != null && s.tracks[opt.exclude] ? roleOf(s.tracks[opt.exclude].inst) : null;
+  const has = { bass: false, drums: false };
+  s.tracks.forEach((t, i) => {
+    if (i === opt.exclude || !audible(t, s)) return;
+    const role = roleOf(t.inst);
+    if (t.notes.length) has[role] = true;
+    for (const n of t.notes) ev.push({ s: n.s, l: n.l, p: n.p, v: 0.9 * t.vol, inst: t.inst, part: 't' + i });
+  });
+  if (!solo) {
+    const nChords = s.bars * s.chordRate;
+    for (let i = 0; i < nChords; i++) {
+      const ch = parseChord(s.chords[i]);
+      if (!ch) continue;
+      const a = i * segLen, vo = voicing(ch, G, st.flavor);
+      (COMP[st.comp] || COMP.off).f(vo, a, segLen, (t, l, p, v) => ev.push({ s: t, l, p, v: v * 0.8, inst: G.inst.comp, part: 'comp' }), ch);
+      if (G.layer) voicing(ch, G, 'triad').forEach(p => ev.push({ s: a, l: segLen, p, v: 0.55, inst: G.layer, part: 'layer' }));
+      if (!has.bass && exRole !== 'bass') {
+        let nx = null;
+        for (let j = i + 1; j < nChords && !nx; j++) nx = parseChord(s.chords[j]);
+        (BASS[st.bass] || BASS.off).f(36 + ch.bass, ch, nx || ch, segLen, (k, l, p, v) => ev.push({ s: a + k, l, p, v, inst: G.inst.bass, part: 'bass' }));
+      }
     }
-    if (st.bass !== 'off') {
-      const b = 36 + ch.bass, stepB = st.bass === '8th' ? 2 : 4;
-      for (let k = 0; k < segLen; k += stepB) ev.push({ s: a + k, l: stepB - 1, p: b, v: k % 4 ? 0.75 : 1, part: 'bass' });
+    const pat = DRUMS[st.drums];
+    if (pat && st.drums !== 'off' && !has.drums && exRole !== 'drums') {
+      for (let b = 0; b < s.bars; b++) {
+        const fill = b % 4 === 3 && b < s.bars - 1 && rngOf(s.seed * 31 + b)() < (G.fill || 0);
+        const crash = b > 0 && b % 4 === 0 && rngOf(s.seed * 31 + b - 1)() < (G.fill || 0);
+        for (const kind in DRUM_NOTE) for (const k of pat[kind] || []) {
+          if (fill && k >= 12) continue;
+          ev.push({ s: b * SPB + k, l: 1, p: DRUM_NOTE[kind], v: (pat.v && pat.v[kind]) || 1, inst: 'drums', part: 'drum' });
+        }
+        if (fill) {
+          const toms = rngOf(s.seed * 17 + b)() < 0.5;
+          [12, 13, 14, 15].forEach((k, j) => ev.push({ s: b * SPB + k, l: 1, p: DRUM_NOTE[toms && j < 3 ? 'tom' : 'snare'], v: 0.55 + j * 0.15, inst: 'drums', part: 'drum' }));
+        }
+        if (crash) ev.push({ s: b * SPB, l: 1, p: DRUM_NOTE.crash, v: 0.8, inst: 'drums', part: 'drum' });
+      }
     }
   }
-  const pat = DRUM_PAT[st.drums];
-  if (pat) for (let b = 0; b < s.bars; b++) for (const kind in pat) for (const k of pat[kind]) ev.push({ s: b * SPB + k, l: 1, p: kind, v: 1, part: 'drum' });
+  if (G.swing) for (const e of ev) if (Math.abs((e.s % 4) - 2) < 0.01) e.s += G.swing;   // ハネ（裏の8分を遅らせる）
   ev.sort((x, y) => x.s - y.s);
   return ev;
 }
 function playEvent(c, out, when, ev, sps) {
-  if (ev.part === 'drum') drum(c, out, when, ev.p, ev.v);
-  else tone(c, out, when, ev.l / sps * 0.95, ev.p, ev.v, ev.part === 'lead' ? song.style.lead : ev.part);
+  if (ev.inst === 'drums') drum(c, out, when, drumKind(ev.p), ev.v);
+  else tone(c, out, when, ev.l / sps * 0.95, ev.p, ev.v, ev.inst);
 }
 
 // ===== 再生 =====
 let player = null;
-function play() {
+function play(o = {}) {
   if (player) return;
   const c = ensureAudio(), sps = song.bpm / 60 * 4, total = song.bars * SPB;
-  let start = cursorStep >= total ? 0 : cursorStep;
+  let start = o.start != null ? o.start : cursorStep >= total ? 0 : cursorStep;
   const bus = c.createGain();
   bus.connect(master);
-  const events = arrange(song);
+  const events = arrange(song, { exclude: o.exclude });
   let idx = events.findIndex(e => e.s >= start);
-  player = { events, sps, total, bus, base: c.currentTime + 0.08 - start / sps, idx: idx < 0 ? events.length : idx, srcs: [] };
+  player = { events, sps, total, bus, base: (o.at || c.currentTime + 0.08) - start / sps, idx: idx < 0 ? events.length : idx, srcs: [], once: !!o.once, exclude: o.exclude };
   scheduleOverlay(start);
   player.timer = setInterval(tick, 25);
   tick();
@@ -620,9 +965,9 @@ function tick() {
   for (;;) {
     if (p.idx >= p.events.length) {
       const endT = p.base + p.total / p.sps;
-      if ($('loop').checked) {
+      if ($('loop').checked && !p.once) {
         if (endT < horizon) {             // 次の周回（編集を反映）
-          p.base = endT; p.events = arrange(song); p.total = song.bars * SPB; p.idx = 0;
+          p.base = endT; p.events = arrange(song, { exclude: p.exclude }); p.total = song.bars * SPB; p.idx = 0;
           scheduleOverlay(0);
           continue;
         }
@@ -635,18 +980,23 @@ function tick() {
     p.idx++;
   }
 }
+// 録音した鼻歌そのものも重ねて鳴らす
 function scheduleOverlay(startStep) {
   const p = player;
-  if (!$('overlay').checked || !rec || !rec.buffer || rec.bpm !== song.bpm) return;
-  const src = ctx.createBufferSource(), g = ctx.createGain();
-  src.buffer = rec.buffer; g.gain.value = 0.9;
-  src.connect(g).connect(p.bus);
-  let when = p.base + startStep / p.sps, off = rec.gridOffset + startStep / p.sps;
-  if (off < 0) { when -= off; off = 0; }
-  if (off >= rec.buffer.duration) return;
-  const lateBy = Math.max(0, ctx.currentTime - when);
-  src.start(when + lateBy, off + lateBy, Math.max(0.01, (p.total - startStep) / p.sps - lateBy));
-  p.srcs.push(src);
+  if (!$('overlay').checked) return;
+  song.tracks.forEach((t, i) => {
+    const r = recs[t.id];
+    if (i === p.exclude || !audible(t) || !r || !r.buffer || r.bpm !== song.bpm || r.gridOffset == null) return;
+    const src = ctx.createBufferSource(), g = ctx.createGain();
+    src.buffer = r.buffer; g.gain.value = 0.9 * t.vol;
+    src.connect(g).connect(p.bus);
+    let when = p.base + startStep / p.sps, off = r.gridOffset + startStep / p.sps;
+    if (off < 0) { when -= off; off = 0; }
+    if (off >= r.buffer.duration) return;
+    const lateBy = Math.max(0, ctx.currentTime - when);
+    src.start(when + lateBy, off + lateBy, Math.max(0.01, (p.total - startStep) / p.sps - lateBy));
+    p.srcs.push(src);
+  });
 }
 function stop() {
   const p = player;
@@ -664,22 +1014,23 @@ function anim() {
   if (!player) return;
   const s = playStep();
   if (s !== null && s >= 0) {
-    const x = xOf(s);
-    if (x > W - 40 || x < KW) { view.sx = Math.max(0, s * view.px - 40); clampView(); }
+    const x = xOf(s % player.total);
+    if (x > W - 40 || x < KW) { view.sx = Math.max(0, (s % player.total) * view.px - 40); clampView(); }
   }
   draw();
   requestAnimationFrame(anim);
 }
-function previewNote(m) {
+function previewNote(m, inst = T().inst) {
   const c = ensureAudio();
-  tone(c, master, c.currentTime + 0.01, 0.25, m, 0.8, song.style.lead);
+  if (inst === 'drums') drum(c, master, c.currentTime + 0.01, drumKind(m), 0.9);
+  else tone(c, master, c.currentTime + 0.01, 0.25, m, 0.8, inst);
 }
 function previewChord(name) {
   const ch = parseChord(name);
   if (!ch) return;
-  const c = ensureAudio();
-  voicing(ch).forEach(p => tone(c, master, c.currentTime + 0.01, 0.6, p, 1, 'keys'));
-  tone(c, master, c.currentTime + 0.01, 0.6, 36 + ch.bass, 1, 'bass');
+  const c = ensureAudio(), G = GENRES[song.style.genre] || GENRES.pop;
+  voicing(ch, G, song.style.flavor).forEach(p => tone(c, master, c.currentTime + 0.01, 0.6, p, 0.9, G.inst.comp));
+  tone(c, master, c.currentTime + 0.01, 0.6, 36 + ch.bass, 1, G.inst.bass);
 }
 
 // ===== ピアノロール =====
@@ -692,6 +1043,7 @@ const yOf = m => HH + (HIGH - m) * view.row - view.sy;
 const stepAt = x => (x - KW + view.sx) / view.px;
 const midiAt = y => HIGH - Math.floor((y - HH + view.sy) / view.row);
 const gridQ = () => +$('quant').value;
+const isDrumTrack = () => roleOf(T().inst) === 'drums';
 
 function resize() {
   const r = cv.parentElement.getBoundingClientRect();
@@ -703,13 +1055,19 @@ function clampView() {
   view.sy = clamp(view.sy, 0, Math.max(0, (HIGH - LOW + 1) * view.row - (H - HH)));
   view.sx = clamp(view.sx, 0, Math.max(0, (song.bars + 8) * SPB * view.px - (W - KW)));
 }
+function centerView() {
+  const t = T(), role = roleOf(t.inst);
+  const mid = t.notes.length ? median(t.notes.map(n => n.p)) : role === 'drums' ? 43 : role === 'bass' ? 45 : 68;
+  view.sy = (HIGH - mid) * view.row - (H - HH) / 2;
+  clampView();
+}
 function rr(c, x, y, w, h, r) { c.beginPath(); c.roundRect ? c.roundRect(x, y, w, h, r) : c.rect(x, y, w, h); }
 
 function draw() {
   const c = g2;
   c.setTransform(DPR, 0, 0, DPR, 0, 0);
   c.fillStyle = '#15151c'; c.fillRect(0, 0, W, H);
-  const sc = scalePcs(song.key), total = song.bars * SPB, segLen = SPB / song.chordRate;
+  const sc = scalePcs(song.key), total = song.bars * SPB, segLen = SPB / song.chordRate, drumMode = isDrumTrack();
 
   // --- 本体 ---
   c.save(); c.beginPath(); c.rect(KW, HH, W - KW, H - HH); c.clip();
@@ -717,9 +1075,10 @@ function draw() {
     const y = yOf(m);
     if (y > H || y + view.row < HH) continue;
     const pc = pcOf(m);
-    c.fillStyle = pc === song.key.tonic ? '#262634' : sc.includes(pc) ? '#1e1e28' : '#17171d';
+    if (drumMode) c.fillStyle = DRUM_KIT[m] ? '#22222e' : '#141418';
+    else c.fillStyle = pc === song.key.tonic ? '#262634' : sc.includes(pc) ? '#1e1e28' : '#17171d';
     c.fillRect(KW, y, W - KW, view.row);
-    c.fillStyle = pc === 0 ? '#2e2e3c' : '#121217';
+    c.fillStyle = pc === 0 && !drumMode ? '#2e2e3c' : '#121217';
     c.fillRect(KW, y + view.row - 1, W - KW, 1);
   }
   const s0 = Math.max(0, Math.floor(stepAt(KW))), s1 = Math.ceil(stepAt(W));
@@ -732,19 +1091,28 @@ function draw() {
   const xe = xOf(total);
   if (xe < W) { c.fillStyle = 'rgba(0,0,0,0.4)'; c.fillRect(Math.max(KW, xe), HH, W, H); }
 
-  // 音符
+  // 音符（ほかのトラックは薄く、選んでいるトラックははっきり）
   c.font = '10px sans-serif';
-  for (const n of song.notes) {
-    const x = xOf(n.s), y = yOf(n.p), w = n.l * view.px;
-    if (x > W || x + w < KW || y > H || y + view.row < HH) continue;
-    c.fillStyle = n === sel ? '#ffd166' : '#5cc8f0';
-    rr(c, x + 1, y + 1, Math.max(2, w - 2), view.row - 2, 3); c.fill();
-    if (w > 28) { c.fillStyle = '#0c2430'; c.fillText(noteName(n.p), x + 4, y + view.row - 4); }
-  }
+  const drawNotes = (t, i, mine) => {
+    const col = TRACK_COLORS[i % TRACK_COLORS.length];
+    c.globalAlpha = mine ? 1 : audible(t) ? 0.3 : 0.12;
+    for (const n of t.notes) {
+      const x = xOf(n.s), y = yOf(n.p), w = n.l * view.px;
+      if (x > W || x + w < KW || y > H || y + view.row < HH) continue;
+      c.fillStyle = mine && n === sel ? '#ffffff' : col;
+      rr(c, x + 1, y + 1, Math.max(2, w - 2), view.row - 2, 3); c.fill();
+      if (mine && w > 28 && t.inst !== 'drums') { c.fillStyle = '#0c1820'; c.fillText(noteName(n.p), x + 4, y + view.row - 4); }
+    }
+    c.globalAlpha = 1;
+  };
+  // ドラムとほかの楽器は音の高さの軸が違うので、選んでいるほうだけ重ねる
+  song.tracks.forEach((t, i) => { if (i !== song.cur && (roleOf(t.inst) === 'drums') === drumMode) drawNotes(t, i, false); });
+  drawNotes(T(), song.cur, true);
+
   // 鼻歌の音程の線
-  const sps = song.bpm / 60 * 4;
+  const sps = song.bpm / 60 * 4, rec = curRec();
   c.lineWidth = 1.5; c.strokeStyle = 'rgba(255, 150, 90, 0.8)';
-  if (rec && rec.disp && rec.bpm === song.bpm) {
+  if (rec && rec.disp && rec.track && rec.bpm === song.bpm) {
     const d = rec.disp, tr = rec.track;
     const i0 = Math.max(0, Math.floor(((stepAt(KW) / sps) + rec.gridOffset - tr.off) / tr.hop));
     const i1 = Math.min(d.length, Math.ceil(((stepAt(W) / sps) + rec.gridOffset - tr.off) / tr.hop));
@@ -770,11 +1138,19 @@ function draw() {
   }
   c.lineWidth = 1;
 
-  if (!song.notes.length && !recState) {
-    c.fillStyle = '#6a6a80'; c.font = '16px sans-serif'; c.textAlign = 'center';
-    c.fillText('「● 録音」を押して鼻歌を歌うか、音声ファイルを読み込んでください', KW + (W - KW) / 2, HH + (H - HH) / 2 - 10);
-    c.font = '13px sans-serif';
-    c.fillText('（ここをクリックして手で音を置くこともできます）', KW + (W - KW) / 2, HH + (H - HH) / 2 + 14);
+  if (!recState) {
+    const cxm = KW + (W - KW) / 2, cym = HH + (H - HH) / 2;
+    c.textAlign = 'center';
+    if (!songEnd()) {
+      c.fillStyle = '#6a6a80'; c.font = '16px sans-serif';
+      c.fillText('「● 録音」を押して鼻歌を歌うか、音声ファイルを読み込んでください', cxm, cym - 10);
+      c.font = '13px sans-serif';
+      c.fillText('（ここをクリックして手で音を置くこともできます）', cxm, cym + 14);
+    } else if (!T().notes.length) {
+      c.fillStyle = '#8a8aa0'; c.font = '14px sans-serif';
+      const what = isDrumTrack() ? '口でドラム（ドゥ・カッ・ツ）' : roleOf(T().inst) === 'bass' ? 'ベースライン' : '重ねたいメロディ';
+      c.fillText(`トラック${song.cur + 1}（${INSTS[T().inst].label}）は空です。「● 録音」で${what}を重ね録りできます`, cxm, HH + 30);
+    }
     c.textAlign = 'left';
   }
   c.restore();
@@ -810,12 +1186,18 @@ function draw() {
     if (x >= KW) { c.fillStyle = '#ff5c6c'; c.fillRect(x, 0, 2, H); }
   }
 
-  // --- 左の鍵盤 ---
+  // --- 左の鍵盤（ドラムのときは楽器名） ---
   c.save(); c.beginPath(); c.rect(0, HH, KW, H - HH); c.clip();
   c.font = '10px sans-serif';
   for (let m = HIGH; m >= LOW; m--) {
     const y = yOf(m);
     if (y > H || y + view.row < HH) continue;
+    if (drumMode) {
+      c.fillStyle = DRUM_KIT[m] ? '#d8d8e0' : '#2a2a32';
+      c.fillRect(0, y, KW - 1, view.row - 1);
+      if (DRUM_KIT[m]) { c.fillStyle = '#222'; c.fillText(DRUM_JP[DRUM_KIT[m]], 3, y + view.row - 3); }
+      continue;
+    }
     const black = [1, 3, 6, 8, 10].includes(pcOf(m));
     c.fillStyle = black ? '#2a2a32' : '#d8d8e0';
     c.fillRect(0, y, KW - 1, view.row - 1);
@@ -829,14 +1211,22 @@ function draw() {
 
 // ===== 編集（マウス・タッチ） =====
 let drag = null;
+const pitchFor = m => (isDrumTrack() ? snapDrum(m) : clamp(m, LOW, HIGH));
 function noteAt(step, m) {
-  for (let i = song.notes.length - 1; i >= 0; i--) {
-    const n = song.notes[i];
-    if (n.p === m && step >= n.s && step < n.s + n.l) return n;
+  const ns = T().notes;
+  for (let i = ns.length - 1; i >= 0; i--) {
+    const n = ns[i];
+    if (n.p === m && step >= n.s && step < n.s + Math.max(n.l, isDrumTrack() ? 1 : 0)) return n;
   }
   return null;
 }
 const posOf = e => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+function placeNote(step, m) {
+  const q = isDrumTrack() ? Math.min(gridQ(), 2) : gridQ();
+  const n = { s: Math.max(0, Math.floor(step / q) * q), l: isDrumTrack() ? 1 : q, p: pitchFor(m) };
+  T().notes.push(n); sel = n; previewNote(n.p);
+  return n;
+}
 
 cv.addEventListener('pointerdown', e => {
   if (e.button === 2) return;
@@ -855,21 +1245,20 @@ cv.addEventListener('pointerdown', e => {
     draw();
     return;
   }
-  if (x < KW) { if (y >= HH) previewNote(midiAt(y)); return; }
+  if (x < KW) { if (y >= HH) previewNote(pitchFor(midiAt(y))); return; }
   if (y < HH) return;
   cv.setPointerCapture(e.pointerId);
-  const step = stepAt(x), m = midiAt(y), q = gridQ(), hit = noteAt(step, m), snap = snapshot();
+  const step = stepAt(x), m = midiAt(y), hit = noteAt(step, m), snap = snapshot();
   if (hit) {
     sel = hit;
-    const edge = xOf(hit.s + hit.l) - x < Math.min(8, hit.l * view.px / 3);
+    const edge = !isDrumTrack() && xOf(hit.s + hit.l) - x < Math.min(8, hit.l * view.px / 3);
     drag = { mode: edge ? 'resize' : 'move', note: hit, step0: step, m0: m, os: hit.s, op: hit.p, snap, changed: false };
     if (!edge) previewNote(hit.p);
   } else if (e.pointerType === 'touch') {
     drag = { mode: 'pan', cx: e.clientX, cy: e.clientY, sx: view.sx, sy: view.sy, step, m, snap, moved: false };
   } else {
-    const n = { s: Math.max(0, Math.floor(step / q) * q), l: q, p: clamp(m, LOW, HIGH) };
-    song.notes.push(n); sel = n; previewNote(n.p);
-    drag = { mode: 'resize', note: n, os: n.s, snap, changed: true };
+    const n = placeNote(step, m);
+    drag = { mode: isDrumTrack() ? 'none' : 'resize', note: n, os: n.s, snap, changed: true };
   }
   draw();
 });
@@ -879,7 +1268,7 @@ cv.addEventListener('pointermove', e => {
     let cur = 'crosshair';
     if (y >= HH && x >= KW) {
       const n = noteAt(stepAt(x), midiAt(y));
-      if (n) cur = xOf(n.s + n.l) - x < Math.min(8, n.l * view.px / 3) ? 'ew-resize' : 'grab';
+      if (n) cur = !isDrumTrack() && xOf(n.s + n.l) - x < Math.min(8, n.l * view.px / 3) ? 'ew-resize' : 'grab';
     } else cur = 'pointer';
     cv.style.cursor = cur;
     return;
@@ -890,12 +1279,13 @@ cv.addEventListener('pointermove', e => {
     if (Math.abs(dx) + Math.abs(dy) > 6) drag.moved = true;
     view.sx = drag.sx - dx; view.sy = drag.sy - dy; clampView();
   } else if (drag.mode === 'move') {
-    const ns = Math.max(0, drag.os + Math.round((step - drag.step0) / q) * q), np = clamp(drag.op + m - drag.m0, LOW, HIGH);
+    const mq = isDrumTrack() ? Math.min(q, 2) : q;
+    const ns = Math.max(0, drag.os + Math.round((step - drag.step0) / mq) * mq), np = pitchFor(drag.op + m - drag.m0);
     if (ns !== n.s || np !== n.p) {
       if (np !== n.p) previewNote(np);
       n.s = ns; n.p = np; drag.changed = true;
     }
-  } else {
+  } else if (drag.mode === 'resize') {
     const l = Math.max(q, Math.round(step / q) * q - drag.os);
     if (l !== n.l) { n.l = l; drag.changed = true; }
   }
@@ -903,10 +1293,7 @@ cv.addEventListener('pointermove', e => {
 });
 cv.addEventListener('pointerup', () => {
   if (!drag) return;
-  if (drag.mode === 'pan' && !drag.moved) {        // タッチで軽くタップ → 音を置く
-    const q = gridQ(), n = { s: Math.max(0, Math.floor(drag.step / q) * q), l: q, p: clamp(drag.m, LOW, HIGH) };
-    song.notes.push(n); sel = n; previewNote(n.p); drag.changed = true;
-  }
+  if (drag.mode === 'pan' && !drag.moved) { placeNote(drag.step, drag.m); drag.changed = true; }  // タッチで軽くタップ → 音を置く
   if (drag.changed) { pushUndo(drag.snap); afterEdit(); }
   drag = null;
   draw();
@@ -936,14 +1323,15 @@ cv.addEventListener('wheel', e => {
 
 function deleteNote(n) {
   pushUndo();
-  song.notes = song.notes.filter(x => x !== n);
+  T().notes = T().notes.filter(x => x !== n);
   if (sel === n) sel = null;
   afterEdit(); draw();
 }
 function afterEdit() {
-  song.notes.sort((a, b) => a.s - b.s || a.p - b.p);
-  const end = song.notes.reduce((a, x) => Math.max(a, x.s + x.l), 0);
+  T().notes.sort((a, b) => a.s - b.s || a.p - b.p);
+  const end = songEnd();
   if (end > song.bars * SPB) { song.bars = Math.ceil(end / SPB); fitChords(); syncUI(); }
+  renderTracks();
   save();
 }
 function fitChords(s = song) {
@@ -959,17 +1347,19 @@ function openChordMenu(i, x) {
   chordIdx = i;
   const box = chordMenu.querySelector('.opts');
   box.innerHTML = '';
-  const add = (label, name) => {
+  const add = name => {
     const b = document.createElement('button');
-    b.textContent = label;
+    b.textContent = name || 'なし';
     b.onclick = () => setChord(name);
     box.appendChild(b);
   };
-  diatonic(song.key).forEach(c => add(c.name, c.name));
-  add('なし', '');
+  const dia = diatonic(song.key);
+  dia.forEach(c => add(c.name));
+  dia.forEach(c => { const s = seventhOf(c, song.key); if (s !== c.name) add(s); });
+  add('');
   const inp = chordMenu.querySelector('input');
   inp.value = song.chords[i] || '';
-  chordMenu.style.left = Math.min(x, W - 240) + 'px';
+  chordMenu.style.left = Math.min(x, W - 260) + 'px';
   chordMenu.style.top = HH + 'px';
   chordMenu.style.display = 'block';
   inp.focus(); inp.select();
@@ -993,14 +1383,15 @@ chordMenu.querySelector('input').addEventListener('keydown', e => {
 
 // ===== 元に戻す =====
 const undoStack = [], redoStack = [];
-const snapshot = () => JSON.stringify({ notes: song.notes, chords: song.chords, key: song.key, bars: song.bars, bpm: song.bpm, chordRate: song.chordRate });
+const snapshot = () => JSON.stringify({ tracks: song.tracks, cur: song.cur, chords: song.chords, key: song.key, bars: song.bars, bpm: song.bpm, chordRate: song.chordRate, style: song.style, seed: song.seed });
 function pushUndo(s = snapshot()) { undoStack.push(s); if (undoStack.length > 200) undoStack.shift(); redoStack.length = 0; }
-function restore(s) { Object.assign(song, JSON.parse(s)); sel = null; syncUI(); save(); draw(); }
+function restore(s) { Object.assign(song, JSON.parse(s)); song.cur = clamp(song.cur, 0, song.tracks.length - 1); sel = null; syncUI(); save(); draw(); }
 function undo() { if (undoStack.length) { redoStack.push(snapshot()); restore(undoStack.pop()); } }
 function redo() { if (redoStack.length) { undoStack.push(snapshot()); restore(redoStack.pop()); } }
 
 // ===== 保存・共有 =====
-const save = () => localStorage.setItem('hanauta-song', JSON.stringify(song));
+const save = () => { try { localStorage.setItem('hanauta-song', JSON.stringify(song)); } catch { } };
+const cleanNotes = (ns, drums) => (ns || []).filter(n => n && n.l > 0).map(n => ({ s: Math.max(0, +n.s || 0), l: Math.max(drums ? 1 : 0.5, +n.l || 1), p: drums ? snapDrum(n.p | 0) : clamp(n.p | 0, LOW, HIGH) }));
 function normalize(o) {
   const s = defaultSong();
   if (!o || typeof o !== 'object') return s;
@@ -1008,10 +1399,30 @@ function normalize(o) {
   s.bpm = clamp(+o.bpm || 100, 40, 240);
   if (o.key && o.key.tonic >= 0 && o.key.tonic < 12) s.key = { tonic: o.key.tonic | 0, mode: o.key.mode === 'minor' ? 'minor' : 'major' };
   s.chordRate = o.chordRate === 2 ? 2 : 1;
-  s.notes = (o.notes || []).filter(n => n && n.l > 0).map(n => ({ s: Math.max(0, n.s | 0), l: Math.max(1, n.l | 0), p: clamp(n.p | 0, LOW, HIGH) }));
   s.bars = clamp(+o.bars || 8, 1, 256);
   s.chords = (o.chords || []).map(c => (parseChord(c) ? c : ''));
-  if (o.style) for (const k in s.style) if (o.style[k]) s.style[k] = o.style[k];
+  s.seed = (+o.seed || 0) | 0;
+  const st = o.style || {};
+  if (GENRES[st.genre]) s.style = genreStyle(st.genre);
+  else if (o.notes) s.style.flavor = 'triad';     // 旧形式（ジャンルなし）のデータ
+  const comp = st.comp || st.chord;
+  if (COMP[comp]) s.style.comp = comp;
+  if (BASS[st.bass]) s.style.bass = st.bass;
+  if (DRUMS[st.drums]) s.style.drums = st.drums;
+  if (['triad', 'seventh', 'add9', 'power'].includes(st.flavor)) s.style.flavor = st.flavor;
+  let tracks = o.tracks;
+  if (!Array.isArray(tracks)) tracks = [{ inst: INSTS[st.lead] ? st.lead : GENRES[s.style.genre].inst.lead, notes: o.notes || [], auto: !st.lead }];
+  s.tracks = tracks.slice(0, 16).map(t => {
+    const inst = INSTS[t.inst] ? t.inst : 'piano', tr = newTrack(inst, !!t.auto);
+    tr.notes = cleanNotes(t.notes, inst === 'drums');
+    tr.vol = clamp(t.vol == null ? 1 : +t.vol, 0, 1.5);
+    tr.mute = !!t.mute; tr.solo = !!t.solo;
+    if (typeof t.id === 'string') tr.id = t.id;
+    return tr;
+  });
+  if (!s.tracks.length) s.tracks = [newTrack('piano')];
+  s.cur = clamp(o.cur | 0, 0, s.tracks.length - 1);
+  s.bars = Math.max(s.bars, Math.ceil(songEnd(s) / SPB));
   fitChords(s);
   return s;
 }
@@ -1020,7 +1431,8 @@ const unb64u = str => Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, 
 async function pipe(bytes, stream) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer()); }
 async function packSong() {
   const o = { t: song.title, b: song.bpm, k: [song.key.tonic, song.key.mode === 'minor' ? 1 : 0], r: song.chordRate, bars: song.bars,
-    n: song.notes.flatMap(n => [n.s, n.l, n.p]), c: song.chords, st: song.style };
+    c: song.chords, st: song.style, sd: song.seed, cur: song.cur,
+    tr: song.tracks.map(t => [t.inst, Math.round(t.vol * 100), (t.mute ? 1 : 0) | (t.solo ? 2 : 0) | (t.auto ? 4 : 0), t.notes.flatMap(n => [n.s, n.l, n.p])]) };
   const raw = new TextEncoder().encode(JSON.stringify(o));
   if (window.CompressionStream) return '1' + b64u(await pipe(raw, new CompressionStream('deflate-raw')));
   return '0' + b64u(raw);
@@ -1028,9 +1440,12 @@ async function packSong() {
 async function unpackSong(str) {
   let bytes = unb64u(str.slice(1));
   if (str[0] === '1') bytes = await pipe(bytes, new DecompressionStream('deflate-raw'));
-  const o = JSON.parse(new TextDecoder().decode(bytes)), notes = [];
-  for (let i = 0; i + 2 < (o.n || []).length; i += 3) notes.push({ s: o.n[i], l: o.n[i + 1], p: o.n[i + 2] });
-  return normalize({ title: o.t, bpm: o.b, key: { tonic: o.k[0], mode: o.k[1] ? 'minor' : 'major' }, chordRate: o.r, bars: o.bars, notes, chords: o.c, style: o.st });
+  const o = JSON.parse(new TextDecoder().decode(bytes));
+  const flat = a => { const ns = []; for (let i = 0; i + 2 < (a || []).length; i += 3) ns.push({ s: a[i], l: a[i + 1], p: a[i + 2] }); return ns; };
+  const base = { title: o.t, bpm: o.b, key: { tonic: o.k[0], mode: o.k[1] ? 'minor' : 'major' }, chordRate: o.r, bars: o.bars, chords: o.c, style: o.st, seed: o.sd, cur: o.cur };
+  if (o.tr) base.tracks = o.tr.map(([inst, vol, fl, ns]) => ({ inst, vol: vol / 100, mute: !!(fl & 1), solo: !!(fl & 2), auto: !!(fl & 4), notes: flat(ns) }));
+  else base.notes = flat(o.n);                         // 旧形式のリンク
+  return normalize(base);
 }
 
 function download(blob, name) {
@@ -1044,7 +1459,7 @@ const fileBase = () => (song.title || '鼻歌スケッチ').replace(/[\\/:*?"<>|
 function midiBytes() {
   const TPS = 120; // 16分 = 120 tick（4分 = 480）
   const vlq = n => { const b = [n & 0x7f]; while ((n >>= 7)) b.unshift((n & 0x7f) | 0x80); return b; };
-  const track = evs => {   // evs: [tick, bytes[]]
+  const track = evs => {   // evs: [tick, bytes[], 順番]
     evs.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
     const out = [];
     let last = 0;
@@ -1059,24 +1474,22 @@ function midiBytes() {
     [0, [0xff, 0x51, 0x03, (us >> 16) & 255, (us >> 8) & 255, us & 255], 0],
     [0, [0xff, 0x58, 0x04, 4, 2, 24, 8], 0],
   ])];
-  const ev = arrange(song);
-  const LEAD_PROG = { piano: 0, synth: 81, strings: 48, flute: 73 };
-  const parts = [
-    { name: 'Melody', ch: 0, prog: LEAD_PROG[song.style.lead], f: e => e.part === 'lead' },
-    { name: 'Chords', ch: 1, prog: song.style.chord === 'pad' ? 89 : 4, f: e => e.part === 'keys' || e.part === 'pad' },
-    { name: 'Bass', ch: 2, prog: 33, f: e => e.part === 'bass' },
-    { name: 'Drums', ch: 9, prog: null, f: e => e.part === 'drum' },
-  ];
-  const DRUM_NOTE = { kick: 36, snare: 38, hat: 42 };
-  for (const pt of parts) {
-    const list = ev.filter(pt.f);
-    if (!list.length) continue;
-    const evs = [[0, [0xff, 0x03, ...text(pt.name)], 0]];
-    if (pt.prog !== null) evs.push([0, [0xc0 | pt.ch, pt.prog], 1]);
+  const ev = arrange(song), groups = new Map();
+  for (const e of ev) { if (!groups.has(e.part)) groups.set(e.part, []); groups.get(e.part).push(e); }
+  const NAMES = { comp: 'Chords (auto)', layer: 'Pad (auto)', bass: 'Bass (auto)', drum: 'Drums (auto)' };
+  let nextCh = 0;
+  for (const [part, list] of groups) {
+    const inst = list[0].inst, isDrum = inst === 'drums';
+    const ch = isDrum ? 9 : nextCh++ === 9 ? nextCh++ : nextCh - 1;
+    if (ch > 15) continue;
+    const name = NAMES[part] || `${+part.slice(1) + 1} ${INSTS[inst].label}`;
+    const evs = [[0, [0xff, 0x03, ...text(name)], 0]];
+    if (!isDrum) evs.push([0, [0xc0 | ch, INSTS[inst].prog], 1]);
     for (const e of list) {
-      const p = pt.ch === 9 ? DRUM_NOTE[e.p] : e.p, v = clamp(Math.round(e.v * 100), 1, 127);
-      evs.push([e.s * TPS, [0x90 | pt.ch, p, v], 3]);
-      evs.push([(e.s + e.l) * TPS - (pt.ch === 9 ? 0 : 1), [0x80 | pt.ch, p, 0], 2]);
+      const p = clamp(Math.round(e.p), 0, 127), v = clamp(Math.round(e.v * 100), 1, 127);
+      const on = Math.round(e.s * TPS), off = Math.max(on + 1, Math.round((e.s + e.l) * TPS) - (isDrum ? 0 : 1));
+      evs.push([on, [0x90 | ch, p, v], 3]);
+      evs.push([off, [0x80 | ch, p, 0], 2]);
     }
     tracks.push(track(evs));
   }
@@ -1100,6 +1513,7 @@ async function renderWav() {
 // ===== 画面とボタン =====
 function msg(s) { $('msg').textContent = s; }
 function toast(s) { const t = $('toast'); t.textContent = s; t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2500); }
+const fillSelect = (el, table, labelOf = v => v.label) => { el.innerHTML = ''; for (const k in table) { const o = document.createElement('option'); o.value = k; o.textContent = labelOf(table[k]); el.appendChild(o); } };
 
 const keySel = $('key');
 for (const mode of ['major', 'minor']) for (let t = 0; t < 12; t++) {
@@ -1107,17 +1521,115 @@ for (const mode of ['major', 'minor']) for (let t = 0; t < 12; t++) {
   o.value = `${t}:${mode}`; o.textContent = keyName({ tonic: t, mode }) + (mode === 'major' ? '（メジャー）' : '（マイナー）');
   keySel.appendChild(o);
 }
+fillSelect($('genre'), GENRES);
+fillSelect($('comp'), COMP);
+fillSelect($('bassPat'), BASS);
+fillSelect($('drumPat'), DRUMS);
+
 function syncUI() {
   $('title').value = song.title;
   $('bpm').value = song.bpm;
   keySel.value = `${song.key.tonic}:${song.key.mode}`;
   $('bars').value = song.bars;
   $('rate').value = song.chordRate;
-  $('lead').value = song.style.lead; $('chordStyle').value = song.style.chord;
-  $('bass').value = song.style.bass; $('drums').value = song.style.drums;
-  $('retrans').disabled = !rec;
+  $('genre').value = song.style.genre; $('comp').value = song.style.comp;
+  $('bassPat').value = song.style.bass; $('drumPat').value = song.style.drums;
+  $('retrans').disabled = !curRec();
+  renderTracks();
 }
-const restart = () => { if (player) { stop(); play(); } };
+
+// ----- トラック -----
+const instOptions = (() => {
+  const groups = { melody: 'メロディ系', bass: 'ベース', drums: 'ドラム' };
+  return Object.entries(groups).map(([role, label]) =>
+    `<optgroup label="${label}">${Object.entries(INSTS).filter(([, v]) => (v.role || 'melody') === role).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('')}</optgroup>`).join('');
+})();
+function renderTracks() {
+  const box = $('tracks');
+  box.innerHTML = '';
+  song.tracks.forEach((t, i) => {
+    const d = document.createElement('div');
+    d.className = 'trk' + (i === song.cur ? ' cur' : '') + (audible(t) ? '' : ' muted');
+    d.style.setProperty('--c', TRACK_COLORS[i % TRACK_COLORS.length]);
+    d.innerHTML = `<button class="name" title="このトラックを選ぶ（録音・編集の対象）"><span class="dot"></span>${i + 1}<small>${t.notes.length ? t.notes.length + '音' : '空'}</small></button>
+      <select title="楽器">${instOptions}</select>
+      <button class="m${t.mute ? ' on' : ''}" title="ミュート">M</button><button class="s${t.solo ? ' on' : ''}" title="ソロ">S</button>
+      <input type="range" min="0" max="1.5" step="0.05" value="${t.vol}" title="音量">
+      ${song.tracks.length > 1 ? '<button class="x" title="トラックを消す">×</button>' : ''}`;
+    const [nameB, inst, mB, sB, vol, xB] = [d.querySelector('.name'), d.querySelector('select'), d.querySelector('.m'), d.querySelector('.s'), d.querySelector('input'), d.querySelector('.x')];
+    inst.value = t.inst;
+    nameB.onclick = () => selectTrack(i);
+    inst.onchange = () => {
+      pushUndo();
+      const was = roleOf(t.inst);
+      t.inst = inst.value; t.auto = false;
+      const now = roleOf(t.inst);
+      if (now === 'drums' && was !== 'drums') t.notes.forEach(n => { n.p = snapDrum(n.p); n.l = 1; });
+      if (now === 'bass' && was === 'melody' && t.notes.length) { const sh = -12 * Math.round((median(t.notes.map(n => n.p)) - 45) / 12); t.notes.forEach(n => (n.p = clamp(n.p + sh, LOW, HIGH))); }
+      selectTrack(i); previewNote(now === 'drums' ? 38 : now === 'bass' ? 40 : 72);
+      save(); restart();
+    };
+    mB.onclick = () => { t.mute = !t.mute; save(); renderTracks(); draw(); restart(); };
+    sB.onclick = () => { t.solo = !t.solo; save(); renderTracks(); draw(); restart(); };
+    vol.oninput = () => { t.vol = +vol.value; save(); };
+    vol.onchange = restart;
+    if (xB) xB.onclick = () => {
+      if (t.notes.length && !confirm(`トラック${i + 1}（${INSTS[t.inst].label}）を消しますか？（↶ で戻せます）`)) return;
+      pushUndo();
+      song.tracks.splice(i, 1);
+      song.cur = clamp(song.cur > i ? song.cur - 1 : song.cur, 0, song.tracks.length - 1);
+      sel = null; syncUI(); save(); draw(); restart();
+    };
+    box.appendChild(d);
+  });
+  const add = document.createElement('div');
+  add.className = 'group addtrk';
+  add.innerHTML = '<span class="hint">重ねる：</span><button data-r="melody">＋メロディ</button><button data-r="bass">＋ベース</button><button data-r="drums">＋ドラム</button>';
+  add.querySelectorAll('button').forEach(b => (b.onclick = () => addTrack(b.dataset.r)));
+  box.appendChild(add);
+}
+function selectTrack(i) {
+  song.cur = i; sel = null;
+  centerView(); syncUI(); save(); draw();
+}
+function addTrack(role) {
+  if (song.tracks.length >= 16) { toast('トラックは 16 本までです'); return; }
+  pushUndo();
+  const G = GENRES[song.style.genre];
+  song.tracks.push(newTrack(role === 'drums' ? 'drums' : role === 'bass' ? G.inst.bass : G.inst.lead));
+  selectTrack(song.tracks.length - 1);
+  msg(`トラック${song.tracks.length}（${ROLE_JP[role]}）を足しました。「● 録音」でほかのトラックを聞きながら重ね録りできます（ヘッドホン推奨）` +
+    (role === 'drums' ? '。口で「ドゥ」＝キック、「カッ」＝スネア、「ツ」＝ハイハット' : ''));
+}
+
+// ----- ジャンルと別のアレンジ -----
+function applyGenre(g) {
+  pushUndo();
+  const G = GENRES[g];
+  song.style = genreStyle(g);
+  for (const t of song.tracks) if (t.auto && roleOf(t.inst) !== 'drums') t.inst = roleOf(t.inst) === 'bass' ? G.inst.bass : G.inst.lead;
+  if (harmonyNotes().length) song.chords = estimateChords();
+  syncUI(); save(); draw(); restart();
+  msg(`ジャンルを「${G.label}」にしました。「🎲 別のアレンジ」で同じジャンルの別案が聞けます`);
+}
+function newArrangement() {
+  pushUndo();
+  const G = GENRES[song.style.genre], before = JSON.stringify(song.style);
+  let rng;
+  for (let tries = 0; tries < 6; tries++) {
+    song.seed = (Math.random() * 1e9) | 0;
+    rng = rngOf(song.seed);
+    const pick = a => a[Math.floor(rng() * a.length)];
+    song.style = { genre: song.style.genre, comp: pick(G.comp), bass: pick(G.bass), drums: pick(G.drums), flavor: pick(G.flavor) };
+    if (JSON.stringify(song.style) !== before) break;
+  }
+  if (harmonyNotes().length) song.chords = estimateChords(rng);
+  syncUI(); save(); draw(); restart();
+  const st = song.style;
+  msg(`別のアレンジ：伴奏「${COMP[st.comp].label}」・ベース「${BASS[st.bass].label}」・ドラム「${DRUMS[st.drums].label}」・コード ${song.chords.filter(Boolean).slice(0, 4).join(' → ')} …（↶ で前の案に戻せます）`);
+}
+
+const restart = () => { if (player && !player.once) { stop(); play(); } };
 
 $('rec').onclick = () => (recState ? stopRec() : startRec());
 $('fileBtn').onclick = () => $('file').click();
@@ -1136,20 +1648,22 @@ $('bpm').onchange = e => { pushUndo(); song.bpm = clamp(+e.target.value || 100, 
 keySel.onchange = () => { pushUndo(); const [t, m] = keySel.value.split(':'); song.key = { tonic: +t, mode: m }; save(); draw(); };
 $('bars').onchange = e => {
   pushUndo();
-  const need = Math.ceil(song.notes.reduce((a, x) => Math.max(a, x.s + x.l), 0) / SPB);
+  const need = Math.ceil(songEnd() / SPB);
   song.bars = clamp(Math.max(need, +e.target.value || 1), 1, 256);
   fitChords(); syncUI(); save(); clampView(); draw();
 };
 $('rate').onchange = () => { pushUndo(); song.chordRate = +$('rate').value; song.chords = estimateChords(); save(); draw(); };
-for (const [id, k] of [['lead', 'lead'], ['chordStyle', 'chord'], ['bass', 'bass'], ['drums', 'drums']]) {
-  $(id).onchange = e => { song.style[k] = e.target.value; save(); if (k === 'lead') previewNote(72); };
+$('genre').onchange = e => applyGenre(e.target.value);
+$('variation').onclick = newArrangement;
+for (const [id, k] of [['comp', 'comp'], ['bassPat', 'bass'], ['drumPat', 'drums']]) {
+  $(id).onchange = e => { pushUndo(); song.style[k] = e.target.value; save(); restart(); };
 }
 function transpose(d) {
   pushUndo();
-  song.notes.forEach(n => (n.p = clamp(n.p + d, LOW, HIGH)));
+  for (const t of song.tracks) if (roleOf(t.inst) !== 'drums') t.notes.forEach(n => (n.p = clamp(n.p + d, LOW, HIGH)));
   song.chords = song.chords.map(c => transposeChord(c, d));
   song.key = { ...song.key, tonic: pcOf(song.key.tonic + d) };
-  if (rec && rec.disp) rec.disp = rec.disp.map(v => v + d);
+  for (const id in recs) if (recs[id].disp) recs[id].disp = recs[id].disp.map(v => v + d);
   syncUI(); save(); draw(); restart();
   msg(`キー ${keyName(song.key)} に移調しました`);
 }
@@ -1158,7 +1672,7 @@ $('tdown').onclick = () => transpose(-1);
 $('autoChord').onclick = () => { pushUndo(); song.chords = estimateChords(); save(); draw(); msg('メロディからコードを付け直しました'); };
 $('undo').onclick = undo;
 $('redo').onclick = redo;
-$('retrans').onclick = () => { if (rec) { transcribe(); $('settings').open = false; } };
+$('retrans').onclick = () => { if (curRec()) { transcribe(); $('settings').open = false; } };
 $('share').onclick = async () => {
   const url = location.origin + location.pathname + '#s=' + await packSong();
   try { await navigator.clipboard.writeText(url); toast('リンクをコピーしました'); }
@@ -1172,12 +1686,14 @@ $('newSong').onclick = () => {
   pushUndo(); stop();
   const keepStyle = song.style;
   song = defaultSong(); song.style = keepStyle;
-  rec = null; sel = null; cursorStep = 0;
-  syncUI(); save(); draw();
+  song.tracks = [newTrack(GENRES[keepStyle.genre].inst.lead)];
+  for (const id in recs) delete recs[id];
+  sel = null; cursorStep = 0;
+  syncUI(); save(); centerView(); draw();
 };
 
 window.addEventListener('keydown', e => {
-  if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.target.type !== 'checkbox') return;
+  if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
   const mod = e.metaKey || e.ctrlKey;
   if (e.code === 'Space') { e.preventDefault(); player ? stop() : play(); }
   else if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
@@ -1188,8 +1704,13 @@ window.addEventListener('keydown', e => {
     e.preventDefault();
     pushUndo();
     const q = gridQ();
-    if (e.key === 'ArrowUp') sel.p = clamp(sel.p + (e.shiftKey ? 12 : 1), LOW, HIGH);
-    if (e.key === 'ArrowDown') sel.p = clamp(sel.p - (e.shiftKey ? 12 : 1), LOW, HIGH);
+    if (isDrumTrack() && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      const i = DRUM_ROWS.indexOf(snapDrum(sel.p));
+      sel.p = DRUM_ROWS[clamp(i + (e.key === 'ArrowUp' ? 1 : -1), 0, DRUM_ROWS.length - 1)];
+    } else {
+      if (e.key === 'ArrowUp') sel.p = clamp(sel.p + (e.shiftKey ? 12 : 1), LOW, HIGH);
+      if (e.key === 'ArrowDown') sel.p = clamp(sel.p - (e.shiftKey ? 12 : 1), LOW, HIGH);
+    }
     if (e.key === 'ArrowLeft') sel.s = Math.max(0, sel.s - q);
     if (e.key === 'ArrowRight') sel.s += q;
     if (e.key === 'ArrowUp' || e.key === 'ArrowDown') previewNote(sel.p);
@@ -1211,10 +1732,11 @@ window.addEventListener('resize', resize);
   }
   syncUI();
   resize();
-  const mid = song.notes.length ? median(song.notes.map(n => n.p)) : 66;
-  view.sy = (HIGH - mid) * view.row - (H - HH) / 2;
-  clampView(); draw();
+  centerView(); draw();
 })();
 
 // テスト用（合成した音声を流し込む）
-window.hanauta = { loadRecording, get song() { return song; }, get rec() { return rec; }, midiBytes, renderWav, packSong, unpackSong };
+window.hanauta = {
+  loadRecording, get song() { return song; }, recs, midiBytes, renderWav, packSong, unpackSong, normalize, arrange,
+  addTrack, selectTrack, applyGenre, newArrangement, analyzeDrums, setSong: s => { song = normalize(s); syncUI(); draw(); },
+};
