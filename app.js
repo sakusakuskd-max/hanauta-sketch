@@ -1733,7 +1733,7 @@ $('share').onclick = async () => {
 $('midi').onclick = () => download(new Blob([midiBytes()], { type: 'audio/midi' }), fileBase() + '.mid');
 $('wav').onclick = async () => { msg('WAV を書き出し中…'); download(await renderWav(), fileBase() + '.wav'); msg('WAV を書き出しました'); };
 $('newSong').onclick = () => {
-  if (!confirm('いまの曲を消して新しく始めますか？（↶ で戻せます）')) return;
+  if (songEnd() && !confirm('いまの曲を消して新しく始めますか？（↶ で戻せます。残したいときは先に「共有」でリンクをコピーしてください）')) return;
   pushUndo(); stop();
   const keepStyle = song.style;
   song = defaultSong(); song.style = keepStyle;
@@ -1773,7 +1773,6 @@ window.addEventListener('resize', resize);
 // メニューは外をクリックしたら閉じる。共有メニューはボタンを押したら閉じる
 document.addEventListener('click', e => { for (const d of document.querySelectorAll('details.menu')) if (d.open && !d.contains(e.target)) d.open = false; });
 for (const id of ['share', 'midi', 'wav']) $(id).addEventListener('click', () => ($('shareMenu').open = false));
-$('newSong').addEventListener('click', () => ($('settings').open = false));
 $('fileBtn').addEventListener('click', () => ($('settings').open = false));
 
 // ===== 起動 =====
