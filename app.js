@@ -637,7 +637,15 @@ async function startRec() {
   stop();
   let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    const base = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    const dev = await pickMic();
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: dev ? { ...base, deviceId: { exact: dev } } : base }); }
+    catch (e) { if (!dev || e.name === 'NotAllowedError') throw e; stream = await navigator.mediaDevices.getUserMedia({ audio: base }); }
+    // 許可を出したあとでないとマイクの名前が取れないので、ここで選び直す（BlackHole などが選ばれていたら付け替える）
+    if (!dev && isVirtualMic(stream.getAudioTracks()[0].label)) {
+      const real = await pickMic();
+      if (real) { stream.getTracks().forEach(t => t.stop()); stream = await navigator.mediaDevices.getUserMedia({ audio: { ...base, deviceId: { exact: real } } }); }
+    }
   } catch (err) { micError(err); return; }
   if (!workletReady) {
     await c.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' })));
@@ -650,7 +658,7 @@ async function startRec() {
   const overdub = song.tracks.some((u, j) => j !== song.cur && u.notes.length);
   const metroOn = $('metro').checked, grid = metroOn || overdub, beat = 60 / song.bpm;
   const r = recState = {
-    stream, src, node, chunks: [], firstT: null, metro: grid, overdub, bpm: song.bpm, drums: roleOf(T().inst) === 'drums',
+    stream, src, node, chunks: [], firstT: null, peak: 0, micLabel: stream.getAudioTracks()[0].label, metro: grid, overdub, bpm: song.bpm, drums: roleOf(T().inst) === 'drums',
     ring: new Float32Array(4096), d: new Float32Array(TAU_MAX + 2),
   };
   if (grid) {
@@ -688,7 +696,35 @@ function micError(err) {
   $('guide').style.background = '#3a1f24';
   msg('マイクが使えません');
 }
+// ===== マイクの選択 =====
+// BlackHole・Teams・Zoom などの仮想デバイスは無音のことが多いので、自動のときは避ける
+const isVirtualMic = l => /blackhole|teams|zoom|loopback|soundflower|virtual|aggregate|集約|obs|krisp|camo|rogue|ishowu/i.test(l || '');
+async function micList() {
+  try { return (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId !== 'communications'); }
+  catch { return []; }
+}
+async function pickMic() {
+  const list = await micList(), saved = localStorage.getItem('hanauta-mic');
+  if (saved && list.some(d => d.deviceId === saved)) return saved;
+  if (!list.some(d => d.label)) return null;   // まだ許可されていない
+  const real = list.filter(d => !isVirtualMic(d.label));
+  const pick = real.find(d => d.deviceId === 'default') || real.find(d => /built-in|内蔵|macbook/i.test(d.label)) || real[0];
+  return pick ? pick.deviceId : null;
+}
+async function fillMics() {
+  const sel = $('mic'), list = await micList(), saved = localStorage.getItem('hanauta-mic') || '';
+  sel.innerHTML = '<option value="">自動（本物のマイクを選ぶ）</option>' + list.filter(d => d.label).map(d =>
+    `<option value="${d.deviceId}">${d.label.replace(/</g, '&lt;')}${isVirtualMic(d.label) ? '（仮想・たぶん無音）' : ''}</option>`).join('');
+  sel.value = list.some(d => d.deviceId === saved) ? saved : '';
+}
+function silentWarning(r) {
+  $('guide').innerHTML = `<b style="color:#ff8a8a">🎤 マイクから音が来ていません。</b>いま使っているマイク：<b>${(r.micLabel || '不明').replace(/</g, '&lt;')}</b><br>
+    ・「■ 止める」を押してから、「⚙ 詳細 → マイク」で MacBook のマイクなど本物のマイクを選んで録り直してください<br>
+    ・Mac の「システム設定 → プライバシーとセキュリティ → マイク」で Chrome がオンになっているかも確認してください`;
+  $('guide').style.background = '#3a1f24';
+}
 function livePitch(r, t, data) {
+  for (let i = 0; i < data.length; i += 8) { const a = Math.abs(data[i]); if (a > r.peak) r.peak = a; }
   r.ring.copyWithin(0, data.length); r.ring.set(data, r.ring.length - data.length);
   const x = downsample(r.ring, ctx.sampleRate, FS), st = x.length - WIN - TAU_MAX;
   if (st < 0) return;
@@ -705,6 +741,7 @@ function livePitch(r, t, data) {
 function recAnim() {
   const r = recState;
   if (!r) return;
+  if (!r.silentWarned && r.firstT !== null && ctx.currentTime - r.firstT > 2.5 && r.peak < 1e-4) { r.silentWarned = true; silentWarning(r); }
   const now = ctx.currentTime, who = `トラック${song.cur + 1}（${INSTS[T().inst].label}）`;
   if (r.metro && now < r.gridZero) msg(`カウント ${Math.min(4, Math.floor((now - (r.gridZero - 4 * 60 / r.bpm)) / (60 / r.bpm)) + 1)} / 4 … 次の小節頭から${r.drums ? '口でドラムを' : '歌って'}ください → ${who}${r.overdub ? '　※ほかのトラックが鳴ります。ヘッドホン推奨' : ''}`);
   else {
@@ -726,6 +763,7 @@ async function stopRec() {
   r.stream.getTracks().forEach(t => t.stop());
   $('rec').classList.remove('on');
   renderTracks();
+  if (r.silentWarned) { silentWarning(r); msg('マイクから音が来ていなかったので、変換しませんでした'); liveTrail = []; draw(); return; }
   const len = r.chunks.reduce((a, b) => a + b.length, 0), sr = ctx.sampleRate;
   if (len < sr * 0.5) { msg('録音が短すぎます'); liveTrail = []; draw(); return; }
   const samples = new Float32Array(len);
@@ -1748,6 +1786,9 @@ $('share').onclick = async () => {
 };
 $('midi').onclick = () => download(new Blob([midiBytes()], { type: 'audio/midi' }), fileBase() + '.mid');
 $('wav').onclick = async () => { msg('WAV を書き出し中…'); download(await renderWav(), fileBase() + '.wav'); msg('WAV を書き出しました'); };
+$('mic').onchange = e => { if (e.target.value) localStorage.setItem('hanauta-mic', e.target.value); else localStorage.removeItem('hanauta-mic'); toast('マイクを切り替えました'); };
+$('settings').addEventListener('toggle', () => { if ($('settings').open) fillMics(); });
+if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) navigator.mediaDevices.addEventListener('devicechange', fillMics);
 $('newSong').onclick = () => {
   if (songEnd() && !confirm('いまの曲を消して新しく始めますか？（↶ で戻せます。残したいときは先に「共有」でリンクをコピーしてください）')) return;
   pushUndo(); stop();
