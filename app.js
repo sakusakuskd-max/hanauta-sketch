@@ -564,7 +564,7 @@ function transcribe(ti = song.cur) {
   centerView();
   cursorStep = 0;
   syncUI(); save(); clampView(); draw();
-  msg(`トラック${ti + 1}（${INSTS[t.inst].label}）：${notes.length} 音に変換しました（BPM ${bpm} ／ キー ${keyName(key)}）。おかしいところはドラッグで直せます`);
+  msg(`トラック${ti + 1}（${INSTS[t.inst].label}）：${notes.length} 音に変換しました（BPM ${bpm} ／ キー ${keyName(key)}）。▶ 再生で伴奏つきで聴けます（違う音はドラッグで直せます）`);
   return true;
 }
 // テンポとグリッドの位置。メトロノームあり／重ね録りなら録音時の値、なければ推定
@@ -669,7 +669,8 @@ async function startRec() {
   };
   liveTrail = [];
   view.sx = 0;
-  $('rec').classList.add('on'); $('rec').textContent = '■ 録音停止';
+  $('rec').classList.add('on'); $('rec').textContent = '■ 止める';
+  renderTracks();
   recAnim();
 }
 function livePitch(r, t, data) {
@@ -708,7 +709,8 @@ async function stopRec() {
   r.node.port.onmessage = null;
   r.src.disconnect(); r.node.disconnect();
   r.stream.getTracks().forEach(t => t.stop());
-  $('rec').classList.remove('on'); $('rec').textContent = '● 録音';
+  $('rec').classList.remove('on');
+  renderTracks();
   const len = r.chunks.reduce((a, b) => a + b.length, 0), sr = ctx.sampleRate;
   if (len < sr * 0.5) { msg('録音が短すぎます'); liveTrail = []; draw(); return; }
   const samples = new Float32Array(len);
@@ -1143,13 +1145,13 @@ function draw() {
     c.textAlign = 'center';
     if (!songEnd()) {
       c.fillStyle = '#6a6a80'; c.font = '16px sans-serif';
-      c.fillText('「● 録音」を押して鼻歌を歌うか、音声ファイルを読み込んでください', cxm, cym - 10);
+      c.fillText('上の「● 録音」を押して、鼻歌を歌ってください', cxm, cym - 10);
       c.font = '13px sans-serif';
       c.fillText('（ここをクリックして手で音を置くこともできます）', cxm, cym + 14);
     } else if (!T().notes.length) {
       c.fillStyle = '#8a8aa0'; c.font = '14px sans-serif';
       const what = isDrumTrack() ? '口でドラム（ドゥ・カッ・ツ）' : roleOf(T().inst) === 'bass' ? 'ベースライン' : '重ねたいメロディ';
-      c.fillText(`トラック${song.cur + 1}（${INSTS[T().inst].label}）は空です。「● 録音」で${what}を重ね録りできます`, cxm, HH + 30);
+      c.fillText(`この${ROLE_JP[roleOf(T().inst)]}パートは空です。カードの「● 録る」で${what}を重ね録りできます`, cxm, HH + 30);
     }
     c.textAlign = 'left';
   }
@@ -1544,21 +1546,33 @@ const instOptions = (() => {
   return Object.entries(groups).map(([role, label]) =>
     `<optgroup label="${label}">${Object.entries(INSTS).filter(([, v]) => (v.role || 'melody') === role).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('')}</optgroup>`).join('');
 })();
+const ROLE_ICON = { melody: '🎵', bass: '🎸', drums: '🥁' };
+const REC_WORD = { melody: '🎤 歌って録る', bass: '🎤 鼻歌で録る', drums: '👄 口で録る' };
 function renderTracks() {
   const box = $('tracks');
-  box.innerHTML = '';
+  box.innerHTML = '<span class="lbl">パート</span>';
+  const busy = !!recState;
   song.tracks.forEach((t, i) => {
+    const role = roleOf(t.inst), recHere = busy && song.cur === i;
     const d = document.createElement('div');
     d.className = 'trk' + (i === song.cur ? ' cur' : '') + (audible(t) ? '' : ' muted');
     d.style.setProperty('--c', TRACK_COLORS[i % TRACK_COLORS.length]);
-    d.innerHTML = `<button class="name" title="このトラックを選ぶ（録音・編集の対象）"><span class="dot"></span>${i + 1}<small>${t.notes.length ? t.notes.length + '音' : '空'}</small></button>
-      <select title="楽器">${instOptions}</select>
-      <button class="m${t.mute ? ' on' : ''}" title="ミュート">M</button><button class="s${t.solo ? ' on' : ''}" title="ソロ">S</button>
-      <input type="range" min="0" max="1.5" step="0.05" value="${t.vol}" title="音量">
-      ${song.tracks.length > 1 ? '<button class="x" title="トラックを消す">×</button>' : ''}`;
-    const [nameB, inst, mB, sB, vol, xB] = [d.querySelector('.name'), d.querySelector('select'), d.querySelector('.m'), d.querySelector('.s'), d.querySelector('input'), d.querySelector('.x')];
+    d.title = 'クリックで選ぶ（譜面で編集できます）';
+    d.innerHTML = `<div class="head">${ROLE_ICON[role]} ${ROLE_JP[role]}<small>${t.notes.length ? t.notes.length + '音' : role === 'melody' ? '空' : '空・自動中'}</small>
+        ${song.tracks.length > 1 ? '<button class="x" title="このパートを消す">×</button>' : ''}</div>
+      <div class="ctl"><button class="rb${recHere ? ' on' : ''}"${busy && !recHere ? ' disabled' : ''}>${recHere ? '■ 止める' : t.notes.length ? '● 録り直す' : '● ' + REC_WORD[role].slice(2)}</button>
+        <select title="音色">${instOptions}</select></div>
+      <div class="ctl"><button class="m${t.mute ? ' on' : ''}" title="ミュート（鳴らさない）">M</button><button class="s${t.solo ? ' on' : ''}" title="ソロ（これだけ鳴らす）">S</button>
+        <input type="range" min="0" max="1.5" step="0.05" value="${t.vol}" title="音量"></div>`;
+    const q = c => d.querySelector(c);
+    const [rB, inst, mB, sB, vol, xB] = [q('.rb'), q('select'), q('.m'), q('.s'), q('input'), q('.x')];
     inst.value = t.inst;
-    nameB.onclick = () => selectTrack(i);
+    d.onclick = e => { if (!e.target.closest('button, select, input') && song.cur !== i) selectTrack(i); };
+    rB.onclick = () => {
+      if (recHere) return stopRec();
+      if (t.notes.length && !confirm(`${ROLE_JP[role]}を録り直しますか？（いまの ${t.notes.length} 音は置き換わります。↶ で戻せます）`)) return;
+      selectTrack(i); startRec();
+    };
     inst.onchange = () => {
       pushUndo();
       const was = roleOf(t.inst);
@@ -1574,7 +1588,7 @@ function renderTracks() {
     vol.oninput = () => { t.vol = +vol.value; save(); };
     vol.onchange = restart;
     if (xB) xB.onclick = () => {
-      if (t.notes.length && !confirm(`トラック${i + 1}（${INSTS[t.inst].label}）を消しますか？（↶ で戻せます）`)) return;
+      if (t.notes.length && !confirm(`${ROLE_JP[role]}（${t.notes.length}音）を消しますか？（↶ で戻せます）`)) return;
       pushUndo();
       song.tracks.splice(i, 1);
       song.cur = clamp(song.cur > i ? song.cur - 1 : song.cur, 0, song.tracks.length - 1);
@@ -1582,23 +1596,60 @@ function renderTracks() {
     };
     box.appendChild(d);
   });
+  // 自分で録っていないパート＝自動伴奏
+  const st = song.style, roles = new Set(song.tracks.map(t => roleOf(t.inst)));
+  const autos = [{ icon: '🎹', name: 'コード伴奏', note: COMP[st.comp] ? COMP[st.comp].label : '', tip: 'コードはメロディから自動で付きます。譜面の上の段のコード名をクリックすると変えられます' }];
+  if (!roles.has('bass')) autos.push({ role: 'bass', icon: '🎸', name: 'ベース', note: BASS[st.bass] ? BASS[st.bass].label : '' });
+  if (!roles.has('drums')) autos.push({ role: 'drums', icon: '🥁', name: 'ドラム', note: DRUMS[st.drums] ? DRUMS[st.drums].label : '' });
+  for (const a of autos) {
+    const d = document.createElement('div');
+    d.className = 'trk auto';
+    d.title = a.tip || `いまはジャンルに合わせて自動で鳴っています。自分で${a.role === 'drums' ? '口ドラム' : '鼻歌'}を録ると、そちらに置き換わります`;
+    d.innerHTML = `<div class="head">${a.icon} ${a.name}<span class="tag">自動</span></div><div class="ctl"><small style="color:#8a8aa0">${a.note}</small></div>` +
+      (a.role ? `<div class="ctl"><button class="rb"${busy ? ' disabled' : ''}>● ${REC_WORD[a.role].slice(2)}</button></div>` : '');
+    const rb = d.querySelector('.rb');
+    if (rb) rb.onclick = () => { addTrack(a.role, true); startRec(); };
+    box.appendChild(d);
+  }
   const add = document.createElement('div');
-  add.className = 'group addtrk';
-  add.innerHTML = '<span class="hint">重ねる：</span><button data-r="melody">＋メロディ</button><button data-r="bass">＋ベース</button><button data-r="drums">＋ドラム</button>';
-  add.querySelectorAll('button').forEach(b => (b.onclick = () => addTrack(b.dataset.r)));
+  add.className = 'addtrk';
+  add.innerHTML = '＋ パートを足す<div><button data-r="melody" title="ハモりや別のメロディ">🎵</button><button data-r="bass">🎸</button><button data-r="drums">🥁</button></div>';
+  add.querySelectorAll('button').forEach(b => { b.disabled = busy; b.onclick = () => addTrack(b.dataset.r); });
   box.appendChild(add);
+  renderGuide();
+  // 上の録音ボタン：選んでいるパートに録る
+  if (!busy) {
+    const role = roleOf(T().inst);
+    $('rec').textContent = T().notes.length ? `● ${ROLE_JP[role]}を録り直す` : `● 録音（${ROLE_JP[role]}）`;
+  }
+}
+// いまやること
+function renderGuide() {
+  const g = $('guide');
+  const has = song.tracks.some(t => t.notes.length), layered = song.tracks.filter(t => t.notes.length).length > 1;
+  if (recState) {
+    g.innerHTML = recState.overdub
+      ? '🎧 ほかのパートが鳴ります。<b>カウント4つのあと</b>、合わせて' + (recState.drums ? '口で「ドゥ（キック）・カッ（スネア）・ツ（ハイハット）」' : '歌って') + 'ください。終わったら <b>■ 止める</b>'
+      : '<b>カウント4つのあと</b>に' + (recState.drums ? '口でドラムを' : '鼻歌を歌って') + 'ください。終わったら <b>■ 止める</b>';
+    return;
+  }
+  const step = (n, text, state) => `<span class="step ${state}">${n} ${text}</span>`;
+  g.innerHTML =
+    step('①', '<b>● 録音</b> を押して鼻歌を歌う', has ? 'done' : 'now') +
+    step('②', '<b>▶ 再生</b>（伴奏が自動で付きます）。ジャンルや <b>🎲</b> で雰囲気を変える', has && !layered ? 'now' : has ? 'done' : '') +
+    step('③', '音を重ねる：下の「自動」パートの <b>● 鼻歌で録る／口で録る</b>（🎧ヘッドホン推奨）', has ? 'now' : '');
 }
 function selectTrack(i) {
   song.cur = i; sel = null;
   centerView(); syncUI(); save(); draw();
 }
-function addTrack(role) {
+function addTrack(role, quiet) {
   if (song.tracks.length >= 16) { toast('トラックは 16 本までです'); return; }
   pushUndo();
   const G = GENRES[song.style.genre];
   song.tracks.push(newTrack(role === 'drums' ? 'drums' : role === 'bass' ? G.inst.bass : G.inst.lead));
   selectTrack(song.tracks.length - 1);
-  msg(`トラック${song.tracks.length}（${ROLE_JP[role]}）を足しました。「● 録音」でほかのトラックを聞きながら重ね録りできます（ヘッドホン推奨）` +
+  if (!quiet) msg(`トラック${song.tracks.length}（${ROLE_JP[role]}）を足しました。カードの「● 録る」で、ほかのパートを聞きながら重ね録りできます（ヘッドホン推奨）` +
     (role === 'drums' ? '。口で「ドゥ」＝キック、「カッ」＝スネア、「ツ」＝ハイハット' : ''));
 }
 
@@ -1719,6 +1770,11 @@ window.addEventListener('keydown', e => {
 });
 document.addEventListener('pointerdown', e => { if (!chordMenu.contains(e.target) && e.target !== cv) hideChordMenu(); });
 window.addEventListener('resize', resize);
+// メニューは外をクリックしたら閉じる。共有メニューはボタンを押したら閉じる
+document.addEventListener('click', e => { for (const d of document.querySelectorAll('details.menu')) if (d.open && !d.contains(e.target)) d.open = false; });
+for (const id of ['share', 'midi', 'wav']) $(id).addEventListener('click', () => ($('shareMenu').open = false));
+$('newSong').addEventListener('click', () => ($('settings').open = false));
+$('fileBtn').addEventListener('click', () => ($('settings').open = false));
 
 // ===== 起動 =====
 (async () => {
