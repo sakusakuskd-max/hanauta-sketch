@@ -638,7 +638,7 @@ async function startRec() {
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
-  } catch (err) { msg('マイクが使えません：' + err.message); return; }
+  } catch (err) { micError(err); return; }
   if (!workletReady) {
     await c.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' })));
     workletReady = true;
@@ -672,6 +672,21 @@ async function startRec() {
   $('rec').classList.add('on'); $('rec').textContent = '■ 止める';
   renderTracks();
   recAnim();
+}
+// マイクが使えないとき：理由と直し方を目立つところに出す
+function micError(err) {
+  const n = err && err.name;
+  const why = n === 'NotFoundError' || n === 'OverconstrainedError' ? 'マイクが見つかりません。マイクがつながっているか確認してください。'
+    : n === 'NotAllowedError' || n === 'SecurityError' ? 'マイクの使用が許可されていません。'
+    : !navigator.mediaDevices ? 'このページではマイクが使えません（https で開いてください）。'
+    : 'マイクを開けませんでした（' + (err && err.message) + '）。';
+  $('guide').innerHTML = `<b style="color:#ff8a8a">🎤 録音できません：</b>${why}<br>
+    ・アドレスバー左の 🔒／マイクのマークから「マイク：許可」にして、ページを再読み込み<br>
+    ・Mac の「システム設定 → プライバシーとセキュリティ → マイク」で、使っているブラウザ（Chrome / Safari）をオン<br>
+    ・アプリの中のブラウザや SNS アプリの中ではマイクが使えないことがあります。Chrome か Safari で直接開いてください<br>
+    ・マイクが使えないときは、スマホのボイスメモで録って「⚙ 詳細 → 音声ファイルから読み込む」でも変換できます`;
+  $('guide').style.background = '#3a1f24';
+  msg('マイクが使えません');
 }
 function livePitch(r, t, data) {
   r.ring.copyWithin(0, data.length); r.ring.set(data, r.ring.length - data.length);
@@ -1626,6 +1641,7 @@ function renderTracks() {
 // いまやること
 function renderGuide() {
   const g = $('guide');
+  g.style.background = '';
   const has = song.tracks.some(t => t.notes.length), layered = song.tracks.filter(t => t.notes.length).length > 1;
   if (recState) {
     g.innerHTML = recState.overdub
