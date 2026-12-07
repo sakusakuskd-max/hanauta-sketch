@@ -1445,7 +1445,100 @@ function undo() { if (undoStack.length) { redoStack.push(snapshot()); restore(un
 function redo() { if (redoStack.length) { undoStack.push(snapshot()); restore(redoStack.pop()); } }
 
 // ===== 保存・共有 =====
-const save = () => { try { localStorage.setItem('hanauta-song', JSON.stringify(song)); } catch { } };
+// 曲はこのブラウザの中に何曲でも残す（hanauta-projects）。PC のファイルにも保存できる
+let projId = null, fileHandle = null, dirty = false;
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+function loadProjects() { try { return JSON.parse(localStorage.getItem('hanauta-projects')) || {}; } catch { return {}; } }
+function storeProjects(ps) { try { localStorage.setItem('hanauta-projects', JSON.stringify(ps)); return true; } catch { return false; } }
+function save(markDirty = true) {
+  if (!projId) projId = newId();
+  const ps = loadProjects();
+  ps[projId] = { title: song.title, updated: Date.now(), file: fileHandle ? fileHandle.name : (ps[projId] && ps[projId].file) || null, song };
+  if (!storeProjects(ps)) toast('ブラウザの保存領域がいっぱいです。古い曲を消すか、PC に保存してください');
+  localStorage.setItem('hanauta-current', projId);
+  if (markDirty && !dirty) { dirty = true; showSaveState(); }
+}
+function showSaveState() {
+  const b = $('saveFile');
+  if (!b) return;
+  b.textContent = dirty && fileHandle ? '💾 保存 ●' : '💾 PCに保存';
+  b.title = fileHandle ? `「${fileHandle.name}」に上書き保存（⌘S）` + (dirty ? '　※まだ保存していない変更があります' : '') : 'PC にファイルとして保存（⌘S）';
+  document.title = (dirty && fileHandle ? '● ' : '') + (song.title || '無題') + ' - 鼻歌スケッチ';
+}
+// 曲を切り替える（一覧から開く・ファイルを開く・新しい曲）
+function switchSong(s, id, handle) {
+  if (recState) stopRec();
+  stop();
+  song = s; projId = id || newId(); fileHandle = handle || null; dirty = false;
+  for (const k in recs) delete recs[k];
+  undoStack.length = 0; redoStack.length = 0;
+  sel = null; cursorStep = 0;
+  save(false); syncUI(); centerView(); draw(); showSaveState(); renderProjects();
+}
+// ----- PC のファイル（.hanauta） -----
+const FILE_TYPES = [{ description: '鼻歌スケッチの曲', accept: { 'application/x-hanauta': ['.hanauta'] } }];
+const songFile = () => new Blob([JSON.stringify({ app: 'hanauta-sketch', version: 2, id: projId, song }, null, 1)], { type: 'application/json' });
+async function saveToFile(saveAs) {
+  try {
+    if (window.showSaveFilePicker) {
+      if (!fileHandle || saveAs) fileHandle = await showSaveFilePicker({ suggestedName: fileBase() + '.hanauta', types: FILE_TYPES });
+      const w = await fileHandle.createWritable();
+      await w.write(songFile()); await w.close();
+      dirty = false; save(false); showSaveState(); renderProjects();
+      toast(`「${fileHandle.name}」に保存しました`);
+    } else {
+      download(songFile(), fileBase() + '.hanauta');     // Safari など：ダウンロードフォルダに保存
+      dirty = false; showSaveState();
+      toast('ダウンロードフォルダに保存しました');
+    }
+  } catch (e) { if (e.name !== 'AbortError') toast('保存できませんでした：' + e.message); }
+}
+async function readSongFile(file, handle) {
+  try {
+    const o = JSON.parse(await file.text());
+    if (!o || (!o.song && !o.tracks && !o.notes)) throw new Error('鼻歌スケッチのファイルではないようです');
+    const s = normalize(o.song || o);
+    if (!s.title) s.title = file.name.replace(/\.[^.]+$/, '');
+    // 同じファイルを開き直したら、一覧の同じ曲を更新する
+    switchSong(s, o.id && typeof o.id === 'string' ? o.id : null, handle);
+    msg(`「${file.name}」を開きました。▶ 再生で聴けます`);
+  } catch (e) { toast('開けませんでした：' + e.message); }
+}
+async function openFromFile() {
+  if (window.showOpenFilePicker) {
+    try { const [h] = await showOpenFilePicker({ types: FILE_TYPES, excludeAcceptAllOption: false }); await readSongFile(await h.getFile(), h); }
+    catch (e) { if (e.name !== 'AbortError') toast('開けませんでした：' + e.message); }
+  } else $('songFile').click();
+}
+const isSongFile = f => /\.(hanauta|json)$/i.test(f.name);
+// ----- このブラウザに残っている曲の一覧 -----
+function renderProjects() {
+  const box = $('projList');
+  if (!box) return;
+  const ps = loadProjects(), ids = Object.keys(ps).sort((a, b) => ps[b].updated - ps[a].updated);
+  const fmt = t => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`; };
+  const esc = x => String(x).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  box.innerHTML = ids.length ? '' : '<div class="hint">まだありません</div>';
+  for (const id of ids) {
+    const p = ps[id], n = (p.song.tracks || []).reduce((a, t) => a + (t.notes || []).length, 0);
+    const row = document.createElement('div');
+    row.className = 'proj' + (id === projId ? ' cur' : '');
+    row.innerHTML = `<button class="open"><b>${esc(p.title || '無題')}</b><small>${fmt(p.updated)}・${n}音${p.file ? '・💾' + esc(p.file) : ''}</small></button>` +
+      (id === projId ? '<span class="tag">開いている曲</span>' : '<button class="x" title="この曲をブラウザから消す">×</button>');
+    row.querySelector('.open').onclick = () => {
+      $('openMenu').open = false;
+      if (id === projId) return;
+      switchSong(normalize(p.song), id);
+      msg(`「${p.title || '無題'}」を開きました`);
+    };
+    const x = row.querySelector('.x');
+    if (x) x.onclick = () => {
+      if (!confirm(`「${p.title || '無題'}」をこのブラウザから消しますか？（元に戻せません。PC に保存したファイルは消えません）`)) return;
+      const q = loadProjects(); delete q[id]; storeProjects(q); renderProjects();
+    };
+    box.appendChild(row);
+  }
+}
 const cleanNotes = (ns, drums) => (ns || []).filter(n => n && n.l > 0).map(n => ({ s: Math.max(0, +n.s || 0), l: Math.max(drums ? 1 : 0.5, +n.l || 1), p: drums ? snapDrum(n.p | 0) : clamp(n.p | 0, LOW, HIGH) }));
 function normalize(o) {
   const s = defaultSong();
@@ -1744,11 +1837,11 @@ window.addEventListener('drop', e => {
   const f = e.dataTransfer.files[0];
   if (!f) return;
   e.preventDefault();
-  importFile(f);
+  if (isSongFile(f)) readSongFile(f); else importFile(f);
 });
 $('file').onchange = e => { const f = e.target.files[0]; if (f) importFile(f); e.target.value = ''; };
 $('play').onclick = () => (player ? stop() : play());
-$('title').oninput = e => { song.title = e.target.value; save(); };
+$('title').oninput = e => { song.title = e.target.value; save(); showSaveState(); };
 $('bpm').onchange = e => { pushUndo(); song.bpm = clamp(+e.target.value || 100, 40, 240); syncUI(); save(); restart(); draw(); };
 keySel.onchange = () => { pushUndo(); const [t, m] = keySel.value.split(':'); song.key = { tonic: +t, mode: m }; save(); draw(); };
 $('bars').onchange = e => {
@@ -1790,19 +1883,32 @@ $('mic').onchange = e => { if (e.target.value) localStorage.setItem('hanauta-mic
 $('settings').addEventListener('toggle', () => { if ($('settings').open) fillMics(); });
 if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) navigator.mediaDevices.addEventListener('devicechange', fillMics);
 $('newSong').onclick = () => {
-  if (songEnd() && !confirm('いまの曲を消して新しく始めますか？（↶ で戻せます。残したいときは先に「共有」でリンクをコピーしてください）')) return;
-  pushUndo(); stop();
-  const keepStyle = song.style;
-  song = defaultSong(); song.style = keepStyle;
-  song.tracks = [newTrack(GENRES[keepStyle.genre].inst.lead)];
-  for (const id in recs) delete recs[id];
-  sel = null; cursorStep = 0;
-  syncUI(); save(); centerView(); draw();
+  const keepStyle = song.style, s2 = defaultSong();
+  s2.style = keepStyle; s2.tracks = [newTrack(GENRES[keepStyle.genre].inst.lead)];
+  switchSong(s2);
+  msg('新しい曲を始めました。前の曲は「📂 開く」の一覧に残っています');
 };
+$('openFile').onclick = () => { $('openMenu').open = false; openFromFile(); };
+$('songFile').onchange = e => { const f = e.target.files[0]; if (f) readSongFile(f); e.target.value = ''; };
+$('saveFile').onclick = () => saveToFile(false);
+$('saveAs').onclick = () => { $('openMenu').open = false; saveToFile(true); };
+$('openMenu').addEventListener('toggle', () => { if ($('openMenu').open) renderProjects(); });
+// 閉じるときに PC へ保存していない変更があれば確認（ブラウザの中には自動で残っている）
+window.addEventListener('beforeunload', e => { if (dirty && fileHandle) { e.preventDefault(); e.returnValue = ''; } });
+// アプリとして入れたとき：.hanauta をダブルクリックで開く
+if ('launchQueue' in window) launchQueue.setConsumer(async p => { if (p.files && p.files.length) { const h = p.files[0]; await readSongFile(await h.getFile(), h); } });
+// 「アプリにする」ボタン（Chrome がインストールできると言ってきたときだけ出す）
+let installEv = null;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEv = e; $('install').hidden = false; });
+window.addEventListener('appinstalled', () => { $('install').hidden = true; toast('アプリとして入れました。Dock や Launchpad から開けます'); });
+$('install').onclick = async () => { if (!installEv) return; installEv.prompt(); await installEv.userChoice; installEv = null; $('install').hidden = true; };
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
 
 window.addEventListener('keydown', e => {
-  if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
   const mod = e.metaKey || e.ctrlKey;
+  if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); saveToFile(e.shiftKey); return; }
+  if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); openFromFile(); return; }
+  if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
   if (e.code === 'Space') { e.preventDefault(); player ? stop() : play(); }
   else if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
   else if (e.key.toLowerCase() === 'r' && !mod) { recState ? stopRec() : startRec(); }
@@ -1839,9 +1945,18 @@ $('fileBtn').addEventListener('click', () => ($('settings').open = false));
     try { song = await unpackSong(h.slice(3)); msg(`共有された「${song.title || '無題'}」を開きました。▶ 再生で聴けます`); }
     catch { msg('リンクが壊れているようです'); }
     history.replaceState(null, '', location.pathname);
+    projId = newId(); save(false);
   } else {
-    try { const s = localStorage.getItem('hanauta-song'); if (s) song = normalize(JSON.parse(s)); } catch { }
+    let ps = loadProjects();
+    // 前の版（1曲だけ保存）からの引っ越し
+    const old = localStorage.getItem('hanauta-song');
+    if (old && !Object.keys(ps).length) { try { const id = newId(), s0 = normalize(JSON.parse(old)); ps[id] = { title: s0.title, updated: Date.now(), song: s0 }; storeProjects(ps); localStorage.setItem('hanauta-current', id); } catch { } }
+    if (old) localStorage.removeItem('hanauta-song');
+    ps = loadProjects();
+    const cur = localStorage.getItem('hanauta-current');
+    if (cur && ps[cur]) { projId = cur; song = normalize(ps[cur].song); }
   }
+  showSaveState();
   syncUI();
   resize();
   centerView(); draw();

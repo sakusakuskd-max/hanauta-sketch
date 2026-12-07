@@ -4,6 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>鼻歌スケッチ</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#1b1b24">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
 <style>
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: #121218; color: #e8e8ee; font: 14px/1.4 -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
@@ -35,6 +39,16 @@
   .panel .row { display: flex; gap: 6px; }
   .panel.list { width: 220px; display: flex; flex-direction: column; gap: 6px; }
   .panel.list button { text-align: left; }
+  #openMenu .panel.list { width: 300px; }
+  #projList { display: flex; flex-direction: column; gap: 4px; max-height: 50vh; overflow-y: auto; }
+  .proj { display: flex; align-items: center; gap: 6px; }
+  .proj .open { flex: 1; display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+  .proj .open b, .proj .open small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .proj .open small { color: #8a8aa0; font-size: 11px; }
+  .proj.cur .open { border-color: #5cc8f0; }
+  .proj .tag { font-size: 11px; color: #5cc8f0; white-space: nowrap; }
+  .proj .x { padding: 2px 8px; }
+  #install { background: #1f3a4a; border-color: #2f6a8a; }
   #guide { padding: 8px 14px; background: #1f2a22; color: #cfe8d4; border-bottom: 1px solid #2a3a2e; font-size: 13px; }
   #guide b { color: #fff; }
   #guide .step { display: inline-block; margin-right: 14px; opacity: .55; }
@@ -109,7 +123,21 @@
     <button id="redo" title="やり直す（⇧⌘Z）">↷</button>
   </div>
   <span class="spacer"></span>
-  <button id="newSong" title="いまの曲を消して、新しい曲を始めます（↶ で戻せます）">＋ 新しい曲</button>
+  <div class="group">
+    <button id="newSong" title="新しい曲を始めます（いまの曲は「📂 開く」の一覧に残ります）">＋ 新しい曲</button>
+    <details id="openMenu" class="menu">
+      <summary>📂 開く ▾</summary>
+      <div class="panel list">
+        <button id="openFile">💻 PC のファイルを開く…（⌘O）</button>
+        <button id="saveAs">💾 名前を付けて PC に保存…（⇧⌘S）</button>
+        <h4>このブラウザに残っている曲</h4>
+        <div id="projList"></div>
+      </div>
+    </details>
+    <button id="saveFile">💾 PCに保存</button>
+    <input id="songFile" type="file" accept=".hanauta,.json,application/json" hidden>
+    <button id="install" hidden title="Dock から開ける PC 用アプリとして入れます">⬇ アプリにする</button>
+  </div>
   <details id="shareMenu" class="menu">
     <summary>共有 ▾</summary>
     <div class="panel list">
